@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+from contextlib import asynccontextmanager
 from typing import Any
 from urllib.parse import parse_qs
 
@@ -9,9 +10,13 @@ from fastapi import FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-BOT_USERNAME = os.getenv("BOT_USERNAME", "krono_stars_bot")
-WEBAPP_URL = os.getenv("WEBAPP_URL", "https://sigmakriper2013-ctrl.github.io/krono-stars/")
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("krono_bot")
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+BOT_USERNAME = os.getenv("BOT_USERNAME", "KronoStarsBot").strip().lstrip("@")
+WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip()
+WEBAPP_URL = os.getenv("WEBAPP_URL", "https://sigmakriper2013-ctrl.github.io/krono-stars/").strip()
 CHANNEL_URL = "https://t.me/krono_stars_channel"
 SUPPORT_URL = "https://t.me/Krono_Stars_support"
 TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
@@ -25,8 +30,25 @@ RULES_TEXT = (
     "5. По спорным ситуациям: @Krono_Stars_support"
 )
 
-app = FastAPI()
-logger = logging.getLogger("krono_bot")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    if BOT_TOKEN and WEBHOOK_URL:
+        try:
+            async with httpx.AsyncClient(timeout=15) as client:
+                resp = await client.post(
+                    f"{TELEGRAM_API}/setWebhook",
+                    json={"url": WEBHOOK_URL},
+                )
+                logger.info("setWebhook response: %s %s", resp.status_code, resp.text)
+        except Exception as exc:
+            logger.error("setWebhook failed: %s", exc)
+    else:
+        logger.warning("BOT_TOKEN or WEBHOOK_URL is missing; webhook not set automatically")
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -40,7 +62,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Локальное состояние в памяти (при отсутствии реальной БД/записей списки пустые)
 LOCAL_USERS: dict[str, dict[str, Any]] = {}
 LOCAL_REFERRALS: dict[str, list[dict[str, Any]]] = {}
 LOCAL_WEEK_STARS: dict[str, int] = {}
@@ -193,7 +214,7 @@ async def handle_start(chat_id: int, user_id: int, username: str | None, start_p
 
 @app.get("/")
 async def root() -> dict[str, Any]:
-    return {"ok": True, "service": "krono-stars-api"}
+    return {"ok": True, "service": "krono-stars-api", "bot": BOT_USERNAME}
 
 
 @app.get("/bootstrap")
@@ -283,6 +304,7 @@ async def withdraw(payload: WithdrawPayload) -> dict[str, Any]:
 @app.post("/webhook")
 async def telegram_webhook(request: Request) -> dict[str, bool]:
     update = await request.json()
+    logger.info("Incoming update keys: %s", list(update.keys()))
 
     message = update.get("message")
     if message and isinstance(message.get("text"), str):
