@@ -6,9 +6,9 @@ from typing import Any
 from urllib.parse import parse_qs
 
 import httpx
+import psycopg
 from fastapi import FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-import psycopg
 from psycopg.rows import dict_row
 from pydantic import BaseModel
 
@@ -182,7 +182,7 @@ def _build_ref_link(uid: str) -> str:
     return f"https://t.me/{BOT_USERNAME}"
 
 
-def _ensure_user_db(conn: psycopg.Connection[Any], uid: str, name: str | None) -> dict[str, Any]:
+def _ensure_user_db(conn: psycopg.Connection[Any], uid: str, name: str | None = None) -> dict[str, Any]:
     default_name = name or (f"User {uid}" if uid != "guest" else "User")
     with conn.cursor() as cur:
         cur.execute(
@@ -194,13 +194,14 @@ def _ensure_user_db(conn: psycopg.Connection[Any], uid: str, name: str | None) -
                     WHEN %s::text IS NOT NULL THEN EXCLUDED.name
                     ELSE users.name
                 END
-            RETURNING user_id, name, balance
+            RETURNING user_id, name, balance, hold, strikes, total_earned, tasks_done, stars_week
             """,
             (uid, default_name, name),
         )
         row = cur.fetchone()
-    return dict(row) if row else {"user_id": uid, "name": default_name, "balance": 0}
-
+    if row:
+        return dict(row)
+    return {
         "user_id": uid,
         "name": default_name,
         "balance": 0,
