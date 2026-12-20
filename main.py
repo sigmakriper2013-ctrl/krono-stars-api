@@ -1,3 +1,4 @@
+import logging
 import os
 from typing import Any
 
@@ -6,17 +7,20 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("krono-stars")
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 MINI_APP_URL = os.getenv(
     "MINI_APP_URL",
     "https://sigmakriper2013-ctrl.github.io/krono-stars/",
-)
-CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/krono_stars_channel")
-SUPPORT_URL = os.getenv("SUPPORT_URL", "https://t.me/krono_stars_support")
+).strip()
+CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/krono_stars_channel").strip()
+SUPPORT_URL = os.getenv("SUPPORT_URL", "https://t.me/krono_stars_support").strip()
 BANNER_URL = os.getenv(
     "BANNER_URL",
     "https://raw.githubusercontent.com/sigmakriper2013-ctrl/krono-stars/main/start-banner.jpg",
-)
+).strip()
 
 app = FastAPI(title="Krono Stars API")
 
@@ -39,17 +43,8 @@ class WithdrawPayload(BaseModel):
     init_data: str = ""
 
 
-async def send_start_message(chat_id: int, user_first_name: str = "друг") -> None:
-    if not BOT_TOKEN:
-        return
-
-    caption = (
-        f"👋 *Привет, {user_first_name}! Добро пожаловать в Krono Stars!*\n\n"
-        "⭐ *Зарабатывай звёзды, выполняя задания в Krono Stars!*\n\n"
-        "🚀 Выполняй простые задания, приглашай друзей и следи за статусом холда."
-    )
-
-    reply_markup = {
+def _build_start_markup() -> dict[str, Any]:
+    return {
         "inline_keyboard": [
             [
                 {
@@ -64,29 +59,64 @@ async def send_start_message(chat_id: int, user_first_name: str = "друг") ->
         ]
     }
 
-    payload: dict[str, Any] = {
-        "chat_id": chat_id,
-        "photo": BANNER_URL,
-        "caption": caption,
-        "parse_mode": "Markdown",
-        "reply_markup": reply_markup,
-    }
 
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        await client.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
-            json=payload,
+async def send_start_message(chat_id: int, user_first_name: str = "друг") -> None:
+    if not BOT_TOKEN:
+        logger.error("BOT_TOKEN is empty in environment variables")
+        return
+
+    safe_name = (user_first_name or "друг").replace("<", "").replace(">", "")
+    caption = (
+        f"👋 <b>Привет, {safe_name}! Добро пожаловать в Krono Stars!</b>\n\n"
+        "⭐ <b>Зарабатывай звёзды, выполняя задания в Krono Stars!</b>\n\n"
+        "🚀 Выполняй простые задания, приглашай друзей и следи за статусом холда."
+    )
+    reply_markup = _build_start_markup()
+    base_api = f"https://api.telegram.org/bot{BOT_TOKEN}"
+
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        if BANNER_URL:
+            photo_resp = await client.post(
+                f"{base_api}/sendPhoto",
+                json={
+                    "chat_id": chat_id,
+                    "photo": BANNER_URL,
+                    "caption": caption,
+                    "parse_mode": "HTML",
+                    "reply_markup": reply_markup,
+                },
+            )
+            logger.info("sendPhoto status=%s body=%s", photo_resp.status_code, photo_resp.text)
+            if photo_resp.status_code == 200 and photo_resp.json().get("ok"):
+                return
+
+        msg_resp = await client.post(
+            f"{base_api}/sendMessage",
+            json={
+                "chat_id": chat_id,
+                "text": caption,
+                "parse_mode": "HTML",
+                "reply_markup": reply_markup,
+                "disable_web_page_preview": True,
+            },
         )
+        logger.info("sendMessage fallback status=%s body=%s", msg_resp.status_code, msg_resp.text)
+
+
+@app.get("/health")
+async def health() -> dict[str, bool]:
+    return {"ok": True}
 
 
 @app.post("/webhook/telegram")
 async def telegram_webhook(update: dict[str, Any]) -> dict[str, bool]:
-    message = update.get("message") or {}
+    logger.info("Incoming update keys: %s", list(update.keys()))
+    message = update.get("message") or update.get("edited_message") or {}
     text = (message.get("text") or "").strip()
     chat = message.get("chat") or {}
     user = message.get("from") or {}
 
-    if text.startswith("/start") and chat.get("id"):
+    if text.startswith("/start") and chat.get("id") is not None:
         first_name = user.get("first_name") or "друг"
         await send_start_message(int(chat["id"]), first_name)
 
@@ -95,7 +125,6 @@ async def telegram_webhook(update: dict[str, Any]) -> dict[str, bool]:
 
 @app.get("/bootstrap")
 async def bootstrap(x_telegram_init_data: str = Header(default="")) -> dict[str, Any]:
-    # Замени заглушки на реальное чтение пользователя, задач, рефералов и рейтинга из БД
     _ = x_telegram_init_data
     return {
         "user": {
