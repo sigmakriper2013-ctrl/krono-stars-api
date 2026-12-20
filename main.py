@@ -1,171 +1,118 @@
-import logging
 import os
-from typing import Any
-
+import logging
+from fastapi import FastAPI, Request
 import httpx
-from fastapi import FastAPI, Header, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("krono-stars")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+WEBAPP_URL = os.getenv("WEBAPP_URL", "https://sigmakriper2013-ctrl.github.io/krono-stars/")
+CHANNEL_URL = "https://t.me/krono_stars_channel"
+SUPPORT_URL = "https://t.me/Krono_Stars_support"
+TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-MINI_APP_URL = os.getenv(
-    "MINI_APP_URL",
-    "https://sigmakriper2013-ctrl.github.io/krono-stars/",
-).strip()
-CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/krono_stars_channel").strip()
-SUPPORT_URL = os.getenv("SUPPORT_URL", "https://t.me/krono_stars_support").strip()
-BANNER_URL = os.getenv(
-    "BANNER_URL",
-    "https://raw.githubusercontent.com/sigmakriper2013-ctrl/krono-stars/main/start-banner.jpg",
-).strip()
-
-app = FastAPI(title="Krono Stars API")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+RULES_TEXT = (
+    "<b>Правила Krono Stars</b>\n\n"
+    "1. Переход в канал <code>@krono_stars_channel</code> — информационный, звёзды за него не начисляются.\n"
+    "2. Награды за задания и рефералов проходят проверку и холд (антифрод).\n"
+    "3. За накрутку, мультиаккаунты и обход проверок начисляются страйки (лимит — 3/3).\n"
+    "4. Вывод доступен от 100 ★ при отсутствии нарушений.\n"
+    "5. По спорным ситуациям: @Krono_Stars_support"
 )
 
-
-class TaskCheckPayload(BaseModel):
-    task_id: int
-    init_data: str = ""
+app = FastAPI()
+logger = logging.getLogger("krono_bot")
 
 
-class WithdrawPayload(BaseModel):
-    amount: int
-    init_data: str = ""
+async def send_telegram(method: str, payload: dict):
+    if not BOT_TOKEN:
+        logger.error("BOT_TOKEN is empty")
+        return
+    async with httpx.AsyncClient(timeout=10) as client:
+        resp = await client.post(f"{TELEGRAM_API}/{method}", json=payload)
+        if resp.status_code >= 400:
+            logger.error("Telegram API error %s: %s", resp.status_code, resp.text)
 
 
-def _build_start_markup() -> dict[str, Any]:
-    return {
+async def handle_start(chat_id: int, user_id: int, start_param: str | None):
+    # Регистрация реферала не должна ломать /start
+    if start_param and start_param.startswith("ref_"):
+        try:
+            ref_owner_id = start_param.removeprefix("ref_")
+            if ref_owner_id != str(user_id):
+                # TODO: сохрани связь referral -> ref_owner_id в своей БД
+                pass
+        except Exception as exc:
+            logger.warning("Referral hook failed: %s", exc)
+
+    text = (
+        "<b>Krono Stars</b>\n\n"
+        "Зарабатывай ★ за задания и приглашения.\n"
+        "Канал: @krono_stars_channel\n"
+        "Поддержка: @Krono_Stars_support\n\n"
+        f"{RULES_TEXT}"
+    )
+
+    keyboard = {
         "inline_keyboard": [
+            [{"text": "Открыть Krono Stars", "web_app": {"url": WEBAPP_URL}}],
             [
-                {
-                    "text": "🚀 Открыть Krono Stars",
-                    "web_app": {"url": MINI_APP_URL},
-                }
+                {"text": "Канал", "url": CHANNEL_URL},
+                {"text": "Поддержка", "url": SUPPORT_URL},
             ],
-            [
-                {"text": "📢 Наш канал", "url": CHANNEL_URL},
-                {"text": "👥 Поддержка", "url": SUPPORT_URL},
-            ],
+            [{"text": "Правила", "callback_data": "show_rules"}],
         ]
     }
 
-
-async def send_start_message(chat_id: int, user_first_name: str = "друг") -> None:
-    if not BOT_TOKEN:
-        logger.error("BOT_TOKEN is empty in environment variables")
-        return
-
-    safe_name = (user_first_name or "друг").replace("<", "").replace(">", "")
-    caption = (
-        f"👋 <b>Привет, {safe_name}! Добро пожаловать в Krono Stars!</b>\n\n"
-        "⭐ <b>Зарабатывай звёзды, выполняя задания в Krono Stars!</b>\n\n"
-        "🚀 Выполняй простые задания, приглашай друзей и следи за статусом холда."
+    await send_telegram(
+        "sendMessage",
+        {
+            "chat_id": chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+            "reply_markup": keyboard,
+        },
     )
-    reply_markup = _build_start_markup()
-    base_api = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
-    async with httpx.AsyncClient(timeout=20.0) as client:
-        if BANNER_URL:
-            photo_resp = await client.post(
-                f"{base_api}/sendPhoto",
-                json={
+
+@app.post("/webhook")
+async def telegram_webhook(request: Request):
+    update = await request.json()
+
+    message = update.get("message")
+    if message and isinstance(message.get("text"), str):
+        text = message["text"].strip()
+        chat_id = message["chat"]["id"]
+        user_id = message["from"]["id"]
+        if text.startswith("/start"):
+            parts = text.split(maxsplit=1)
+            payload = parts[1].strip() if len(parts) > 1 else None
+            await handle_start(chat_id, user_id, payload)
+        elif text.startswith("/rules"):
+            await send_telegram(
+                "sendMessage",
+                {
                     "chat_id": chat_id,
-                    "photo": BANNER_URL,
-                    "caption": caption,
+                    "text": RULES_TEXT,
                     "parse_mode": "HTML",
-                    "reply_markup": reply_markup,
+                    "disable_web_page_preview": True,
                 },
             )
-            logger.info("sendPhoto status=%s body=%s", photo_resp.status_code, photo_resp.text)
-            if photo_resp.status_code == 200 and photo_resp.json().get("ok"):
-                return
 
-        msg_resp = await client.post(
-            f"{base_api}/sendMessage",
-            json={
+    callback = update.get("callback_query")
+    if callback and callback.get("data") == "show_rules":
+        chat_id = callback["message"]["chat"]["id"]
+        await send_telegram(
+            "answerCallbackQuery",
+            {"callback_query_id": callback["id"]},
+        )
+        await send_telegram(
+            "sendMessage",
+            {
                 "chat_id": chat_id,
-                "text": caption,
+                "text": RULES_TEXT,
                 "parse_mode": "HTML",
-                "reply_markup": reply_markup,
                 "disable_web_page_preview": True,
             },
         )
-        logger.info("sendMessage fallback status=%s body=%s", msg_resp.status_code, msg_resp.text)
-
-
-@app.get("/health")
-async def health() -> dict[str, bool]:
-    return {"ok": True}
-
-
-@app.post("/webhook/telegram")
-async def telegram_webhook(update: dict[str, Any]) -> dict[str, bool]:
-    logger.info("Incoming update keys: %s", list(update.keys()))
-    message = update.get("message") or update.get("edited_message") or {}
-    text = (message.get("text") or "").strip()
-    chat = message.get("chat") or {}
-    user = message.get("from") or {}
-
-    if text.startswith("/start") and chat.get("id") is not None:
-        first_name = user.get("first_name") or "друг"
-        await send_start_message(int(chat["id"]), first_name)
 
     return {"ok": True}
-
-
-@app.get("/bootstrap")
-async def bootstrap(x_telegram_init_data: str = Header(default="")) -> dict[str, Any]:
-    _ = x_telegram_init_data
-    return {
-        "user": {
-            "strikes": 0,
-            "ref_link": "https://t.me/krono_stars_bot",
-        },
-        "balance": 0,
-        "hold": 0,
-        "goal": 3000,
-        "level": "Новичок",
-        "tasks": [],
-        "referrals": [],
-        "referrals_count": 0,
-        "leaders": {
-            "all": [],
-            "week": [],
-        },
-    }
-
-
-@app.get("/leaders")
-async def leaders(period: str = "all") -> dict[str, Any]:
-    _ = period
-    return {"rows": []}
-
-
-@app.post("/tasks/check")
-async def check_task(payload: TaskCheckPayload) -> dict[str, Any]:
-    return {
-        "task_id": payload.task_id,
-        "status": "hold",
-        "progress": 50,
-        "time": "Холд 48ч • Антифрод",
-        "message": "Задание отправлено на проверку",
-    }
-
-
-@app.post("/withdraw")
-async def withdraw(payload: WithdrawPayload) -> dict[str, Any]:
-    if payload.amount < 100:
-        raise HTTPException(status_code=400, detail="Минимальная сумма вывода — 100 ★")
-    return {
-        "message": f"Заявка на вывод {payload.amount} ★ создана",
-    }
