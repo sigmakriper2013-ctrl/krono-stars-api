@@ -185,19 +185,20 @@ def _build_ref_link(uid: str) -> str:
 def _ensure_user_db(conn: psycopg.Connection[Any], uid: str, name: str | None = None) -> dict[str, Any]:
     default_name = name or (f"User {uid}" if uid != "guest" else "User")
     with conn.cursor() as cur:
-        cur.execute(
+                cur.execute(
             """
             INSERT INTO users (user_id, name)
             VALUES (%s, %s)
             ON CONFLICT (user_id) DO UPDATE
                 SET name = CASE
-                    WHEN %s IS NOT NULL AND %s <> '' THEN %s
+                    WHEN %s::text IS NOT NULL THEN EXCLUDED.name
                     ELSE users.name
                 END
-            RETURNING user_id, name, balance, hold, strikes, total_earned, tasks_done, stars_week
+            RETURNING user_id, name, balance
             """,
-            (uid, default_name, name, name, name),
-        )
+            (uid, default_name, name),
+                )
+        
         row = cur.fetchone()
     return dict(row) if row else {
         "user_id": uid,
