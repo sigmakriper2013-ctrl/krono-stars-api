@@ -1,13 +1,16 @@
+import json
 import logging
 import os
 from typing import Any
+from urllib.parse import parse_qs
 
 import httpx
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+BOT_USERNAME = os.getenv("BOT_USERNAME", "krono_stars_bot")
 WEBAPP_URL = os.getenv("WEBAPP_URL", "https://sigmakriper2013-ctrl.github.io/krono-stars/")
 CHANNEL_URL = "https://t.me/krono_stars_channel"
 SUPPORT_URL = "https://t.me/Krono_Stars_support"
@@ -37,42 +40,102 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-DEFAULT_TASKS = [
+# Локальное состояние в памяти (при отсутствии реальной БД/записей списки пустые)
+LOCAL_USERS: dict[str, dict[str, Any]] = {}
+LOCAL_REFERRALS: dict[str, list[dict[str, Any]]] = {}
+LOCAL_WEEK_STARS: dict[str, int] = {}
+LOCAL_ALL_STARS: dict[str, int] = {}
+
+DEFAULT_TASKS: list[dict[str, Any]] = [
     {
         "id": 1,
         "icon": "★",
-        "title": "Подписка на канал Krono Stars",
-        "meta": "Новости и анонсы",
-        "reward": 150,
-        "time": "До 1 мин",
+        "title": "Канал Krono Stars",
+        "meta": "Без награды • новости и анонсы",
+        "reward": 0,
+        "time": "Информационно",
         "progress": 0,
         "status": "todo",
         "url": CHANNEL_URL,
     }
 ]
 
-DEFAULT_LEADERS = {
-    "all": [
-        {"rank": 1, "name": "KronoLeader", "sub": "Ветеран", "stars": 4200},
-        {"rank": 2, "name": "StarHunter", "sub": "Участник", "stars": 2850},
-        {"rank": 3, "name": "Nova", "sub": "Участник", "stars": 1900},
-    ],
-    "week": [
-        {"rank": 1, "name": "StarHunter", "sub": "Неделя", "stars": 920},
-        {"rank": 2, "name": "KronoLeader", "sub": "Неделя", "stars": 740},
-        {"rank": 3, "name": "Nova", "sub": "Неделя", "stars": 510},
-    ],
-}
-
 
 class TaskCheckPayload(BaseModel):
     task_id: int
     init_data: str = ""
+    user_id: str | int | None = None
 
 
 class WithdrawPayload(BaseModel):
     amount: int
     init_data: str = ""
+    user_id: str | int | None = None
+
+
+def _extract_user_id(init_data: str = "", explicit_user_id: str | int | None = None) -> str:
+    if explicit_user_id is not None and str(explicit_user_id).strip():
+        return str(explicit_user_id).strip()
+    if init_data:
+        try:
+            parsed = parse_qs(init_data)
+            raw_user = (parsed.get("user") or [None])[0]
+            if raw_user:
+                user_obj = json.loads(raw_user)
+                if user_obj.get("id") is not None:
+                    return str(user_obj["id"])
+        except Exception:
+            pass
+    return "guest"
+
+
+def _ensure_user(uid: str, name: str | None = None) -> dict[str, Any]:
+    user = LOCAL_USERS.setdefault(
+        uid,
+        {
+            "name": name or (f"User {uid}" if uid != "guest" else "User"),
+            "balance": 0,
+            "hold": 0,
+            "strikes": 0,
+        },
+    )
+    if name:
+        user["name"] = name
+    return user
+
+
+def _build_ref_link(uid: str) -> str:
+    if uid and uid != "guest":
+        return f"https://t.me/{BOT_USERNAME}?start=ref_{uid}"
+    return f"https://t.me/{BOT_USERNAME}"
+
+
+def _build_local_leaders() -> dict[str, list[dict[str, Any]]]:
+    all_rows = [
+        {
+            "rank": idx + 1,
+            "name": LOCAL_USERS.get(uid, {}).get("name", f"User {uid}"),
+            "sub": "Участник",
+            "stars": stars,
+        }
+        for idx, (uid, stars) in enumerate(
+            sorted(LOCAL_ALL_STARS.items(), key=lambda x: x[1], reverse=True)
+        )
+        if stars > 0
+    ]
+    week_rows = [
+        {
+            "rank": idx + 1,
+            "name": LOCAL_USERS.get(uid, {}).get("name", f"User {uid}"),
+            "sub": "Неделя",
+            "stars": stars,
+        }
+        for idx, (uid, stars) in enumerate(
+            sorted(LOCAL_WEEK_STARS.items(), key=lambda x: x[1], reverse=True)
+        )
+        if stars > 0
+    ]
+    return {"all": all_rows, "week": week_rows}
 
 
 async def send_telegram(method: str, payload: dict[str, Any]) -> None:
@@ -85,11 +148,17 @@ async def send_telegram(method: str, payload: dict[str, Any]) -> None:
             logger.error("Telegram API error %s: %s", resp.status_code, resp.text)
 
 
-async def handle_start(chat_id: int, user_id: int, start_param: str | None) -> None:
+async def handle_start(chat_id: int, user_id: int, username: str | None, start_param: str | None) -> None:
+    uid = str(user_id)
+    _ensure_user(uid, username)
+
     if start_param and start_param.startswith("ref_"):
-        ref_owner_id = start_param.removeprefix("ref_")
-        if ref_owner_id != str(user_id):
-            logger.info("Referral candidate: user=%s ref=%s", user_id, ref_owner_id)
+        ref_owner_id = start_param.removeprefix("ref_").strip()
+        if ref_owner_id and ref_owner_id != uid:
+            _ensure_user(ref_owner_id)
+            refs = LOCAL_REFERRALS.setdefault(ref_owner_id, [])
+            if not any(r.get("id") == uid for r in refs):
+                refs.append({"id": uid, "name": username or f"User {uid}", "bonus": 0})
 
     text = (
         "<b>Krono Stars</b>\n\n"
@@ -128,27 +197,46 @@ async def root() -> dict[str, Any]:
 
 
 @app.get("/bootstrap")
-async def bootstrap() -> dict[str, Any]:
+async def bootstrap(user_id: str | None = Query(default=None), init_data: str = Query(default="")) -> dict[str, Any]:
+    uid = _extract_user_id(init_data=init_data, explicit_user_id=user_id)
+    user = _ensure_user(uid)
+    refs = LOCAL_REFERRALS.get(uid, []) if uid != "guest" else []
+    leaders_data = _build_local_leaders()
+
     return {
-        "balance": 0,
-        "hold": 0,
+        "balance": int(user.get("balance", 0)),
+        "hold": int(user.get("hold", 0)),
         "goal": 3000,
-        "user": {"strikes": 0, "ref_link": "https://t.me/krono_stars_bot"},
+        "user": {
+            "strikes": int(user.get("strikes", 0)),
+            "ref_link": _build_ref_link(uid),
+        },
         "tasks": DEFAULT_TASKS,
-        "referrals": [],
-        "referrals_count": 0,
-        "leaders": DEFAULT_LEADERS,
+        "referrals": refs,
+        "referrals_count": len(refs),
+        "leaders": leaders_data,
     }
 
 
 @app.get("/leaders")
 async def leaders(period: str = "all") -> dict[str, Any]:
-    rows = DEFAULT_LEADERS.get(period, DEFAULT_LEADERS["all"])
+    leaders_data = _build_local_leaders()
+    rows = leaders_data.get(period, [])
     return {"period": period, "rows": rows}
 
 
 @app.post("/tasks/check")
 async def check_task(payload: TaskCheckPayload) -> dict[str, Any]:
+    uid = _extract_user_id(init_data=payload.init_data, explicit_user_id=payload.user_id)
+    _ensure_user(uid)
+
+    if payload.task_id == 1:
+        return {
+            "status": "done",
+            "progress": 100,
+            "time": "Без награды",
+            "message": "Канал открыт • награда не начисляется",
+        }
     return {
         "status": "hold",
         "progress": 50,
@@ -159,10 +247,36 @@ async def check_task(payload: TaskCheckPayload) -> dict[str, Any]:
 
 @app.post("/withdraw")
 async def withdraw(payload: WithdrawPayload) -> dict[str, Any]:
+    uid = _extract_user_id(init_data=payload.init_data, explicit_user_id=payload.user_id)
+    user = _ensure_user(uid)
+    amount = int(payload.amount)
+    balance = int(user.get("balance", 0))
+    hold = int(user.get("hold", 0))
+
+    if amount < 100:
+        return {
+            "ok": False,
+            "balance": balance,
+            "hold": hold,
+            "message": "Минимальная сумма вывода — 100 ★",
+        }
+
+    if amount > balance:
+        return {
+            "ok": False,
+            "balance": balance,
+            "hold": hold,
+            "message": "Недостаточно доступных ★ на балансе",
+        }
+
+    user["balance"] = balance - amount
+    user["hold"] = hold + amount
+
     return {
-        "balance": 0,
-        "hold": payload.amount,
-        "message": f"Заявка на вывод {payload.amount} ★ создана",
+        "ok": True,
+        "balance": user["balance"],
+        "hold": user["hold"],
+        "message": f"Заявка на вывод {amount} ★ создана",
     }
 
 
@@ -174,11 +288,14 @@ async def telegram_webhook(request: Request) -> dict[str, bool]:
     if message and isinstance(message.get("text"), str):
         text = message["text"].strip()
         chat_id = message["chat"]["id"]
-        user_id = message["from"]["id"]
+        from_user = message.get("from") or {}
+        user_id = int(from_user.get("id", chat_id))
+        username = from_user.get("first_name") or from_user.get("username")
+
         if text.startswith("/start"):
             parts = text.split(maxsplit=1)
             payload = parts[1].strip() if len(parts) > 1 else None
-            await handle_start(chat_id, user_id, payload)
+            await handle_start(chat_id, user_id, username, payload)
         elif text.startswith("/rules"):
             await send_telegram(
                 "sendMessage",
