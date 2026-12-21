@@ -25,7 +25,8 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 ADMIN_CHAT_ID = os.environ["ADMIN_CHAT_ID"].strip()
 ADMIN_USER_ID = os.environ.get("ADMIN_USER_ID", "").strip()
 ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "tretyi23").strip().lstrip("@").lower()
-ALLOWED_WITHDRAW_TIERS = {15, 25, 50, 100, 500}
+ALLOWED_WITHDRAW_TIERS = {15, 25, 50, 100}
+NFT_MIN_BALANCE = 500
 MAX_INIT_DATA_AGE_SEC = 86400
 
 USERS = {}
@@ -129,6 +130,7 @@ class WithdrawReq(BaseModel):
     amount: int
     init_data: str
     idempotency_key: str | None = None
+    mode: str | None = None
 
 
 class SetBalanceReq(BaseModel):
@@ -165,8 +167,6 @@ def bootstrap(init_data: str = "", user_id: str = "", username: str = ""):
         "withdrawals": list(reversed(user_items)),
         "leaders": {"all": [], "week": []},
     }
-
-
 @app.get("/leaders")
 def leaders(period: str = "all"):
     rows = []
@@ -227,8 +227,6 @@ def check_task(req: TaskCheckReq):
 
 @app.post("/withdraw")
 def create_withdraw(req: WithdrawReq):
-    if req.amount not in ALLOWED_WITHDRAW_TIERS:
-        raise HTTPException(400, "Недопустимый пакет")
     tg_user = verify_init_data(req.init_data)
     uid = str(tg_user["id"])
     uname = normalize_username(tg_user.get("username"))
@@ -240,22 +238,43 @@ def create_withdraw(req: WithdrawReq):
         return {"ok": True, "balance": u["balance"], "hold": u["hold"], "request": item}
 
     u = USERS.setdefault(uid, {"balance": 0, "hold": 0, "username": uname})
-    if u["balance"] < req.amount:
-        raise HTTPException(400, "Недостаточно звёзд")
+    is_nft_all = req.mode == "nft_all" or int(req.amount) >= NFT_MIN_BALANCE
 
-    u["balance"] -= req.amount
-    u["hold"] += req.amount
+    if is_nft_all:
+        if u["balance"] < NFT_MIN_BALANCE:
+            raise HTTPException(400, f"Для NFT нужно минимум {NFT_MIN_BALANCE} ★ на балансе")
+        withdraw_amount = int(u["balance"])
+    else:
+        if req.amount not in ALLOWED_WITHDRAW_TIERS:
+            raise HTTPException(400, "Недопустимый пакет")
+        if u["balance"] < req.amount:
+            raise HTTPException(400, "Недостаточно звёзд")
+        withdraw_amount = int(req.amount)
+
+    u["balance"] -= withdraw_amount
+    u["hold"] += withdraw_amount
 
     req_id = uuid.uuid4().hex[:8]
-    tier_note = " (NFT / крупный тир)" if req.amount >= 500 else ""
-    item = {"id": req_id, "user_id": uid, "username": uname, "amount": req.amount, "status": "pending"}
+    tier_note = " (NFT / ВЕСЬ БАЛАНС)" if is_nft_all else ""
+    item = {
+        "id": req_id,
+        "user_id": uid,
+        "username": uname,
+        "amount": withdraw_amount,
+        "mode": "nft_all" if is_nft_all else "tier",
+        "status": "pending",
+    }
     WITHDRAWALS[req_id] = item
     if req.idempotency_key:
         IDEMPOTENCY[req.idempotency_key] = req_id
 
     send_telegram("sendMessage", {
         "chat_id": ADMIN_CHAT_ID,
-        "text": f"Заявка на вывод #{req_id}{tier_note}\nПользователь: @{uname or uid}\nСумма: {req.amount} ★",
+        "text": (
+            f"Заявка на вывод #{req_id}{tier_note}\n"
+            f"Пользователь: @{uname or uid}\n"
+            f"Сумма к списанию: {withdraw_amount} ★"
+        ),
         "reply_markup": {
             "inline_keyboard": [[
                 {"text": "Одобрить", "callback_data": f"wd:approve:{req_id}"},
