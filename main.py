@@ -1,14 +1,6 @@
-import hashlib
-import hmac
-import json
-import os
-import sqlite3
-import threading
-import time
-import uuid
+import hashlib, hmac, json, os, sqlite3, threading, time, uuid
 from contextlib import asynccontextmanager, contextmanager
 from urllib.parse import parse_qsl
-
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -22,31 +14,18 @@ WEBAPP_URL = os.environ.get("WEBAPP_URL", "").strip()
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip()
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
 AUTO_SET_WEBHOOK = os.environ.get("AUTO_SET_WEBHOOK", "1").strip().lower() in {"1", "true", "yes"}
+WINTER_THEME = os.environ.get("WINTER_THEME", "").strip().lower() in {"1", "true", "yes", "on"}
 
 ALLOWED_WITHDRAW_TIERS = {15, 25, 50, 100}
 NFT_MIN_BALANCE = 500
 MAX_INIT_DATA_AGE_SEC = 86400
 TASK_HOLD_SECONDS = 48 * 3600
 DB_PATH = os.environ.get("DB_PATH", "krono_stars.db")
-
 STATE_LOCK = threading.Lock()
 
-# Сюда добавляются задания по каналам:
-# kind: "subscribe" | "subscribe_react"
 TASKS = [
-    {
-        "id": 1,
-        "title": "Подписка на Krono Stars",
-        "icon": "★",
-        "kind": "subscribe",
-        "chat_id": "@krono_stars_channel",
-        "url": "https://t.me/krono_stars_channel",
-        "reward": 0,
-        "meta": "Канал проекта",
-        "time": "без награды",
-    },
+    {"id": 1, "title": "Подписка на Krono Stars", "icon": "★", "kind": "subscribe", "chat_id": "@krono_stars_channel", "url": "https://t.me/krono_stars_channel", "reward": 0, "meta": "Канал проекта", "time": "без награды"},
 ]
-
 RULES_TEXT = (
     "Правила Krono Stars\n\n"
     "1. Переход в канал @krono_stars_channel — информационный, звёзды за него не начисляются.\n"
@@ -55,7 +34,6 @@ RULES_TEXT = (
     "4. Доступные пакеты вывода подарками: 15, 25, 50 и 100 ★ (при отсутствии нарушений).\n"
     "5. По спорным ситуациям: @Krono_Stars_support"
 )
-
 
 @contextmanager
 def get_db():
@@ -70,64 +48,26 @@ def get_db():
     finally:
         conn.close()
 
-
 def init_db() -> None:
     with get_db() as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id TEXT PRIMARY KEY,
-                username TEXT NOT NULL DEFAULT '',
-                referrer_id TEXT NOT NULL DEFAULT '',
-                balance INTEGER NOT NULL DEFAULT 0,
-                hold INTEGER NOT NULL DEFAULT 0,
-                pending_rewards_json TEXT NOT NULL DEFAULT '[]',
-                last_task_at REAL NOT NULL DEFAULT 0
-            )
-        """)
+        conn.execute("CREATE TABLE IF NOT EXISTS users (user_id TEXT PRIMARY KEY, username TEXT NOT NULL DEFAULT '', referrer_id TEXT NOT NULL DEFAULT '', balance INTEGER NOT NULL DEFAULT 0, hold INTEGER NOT NULL DEFAULT 0, pending_rewards_json TEXT NOT NULL DEFAULT '[]', last_task_at REAL NOT NULL DEFAULT 0)")
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
         if "referrer_id" not in cols:
             conn.execute("ALTER TABLE users ADD COLUMN referrer_id TEXT NOT NULL DEFAULT ''")
-
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS withdrawals (
-                id TEXT PRIMARY KEY,
-                user_id TEXT NOT NULL,
-                username TEXT NOT NULL DEFAULT '',
-                amount INTEGER NOT NULL,
-                mode TEXT NOT NULL,
-                status TEXT NOT NULL
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS idempotency (
-                idem_key TEXT PRIMARY KEY,
-                request_id TEXT NOT NULL
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS user_tasks (
-                user_id TEXT NOT NULL,
-                task_id INTEGER NOT NULL,
-                status TEXT NOT NULL,
-                time_label TEXT NOT NULL,
-                PRIMARY KEY (user_id, task_id)
-            )
-        """)
-
+        conn.execute("CREATE TABLE IF NOT EXISTS withdrawals (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, username TEXT NOT NULL DEFAULT '', amount INTEGER NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS idempotency (idem_key TEXT PRIMARY KEY, request_id TEXT NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS user_tasks (user_id TEXT NOT NULL, task_id INTEGER NOT NULL, status TEXT NOT NULL, time_label TEXT NOT NULL, PRIMARY KEY (user_id, task_id))")
 
 def normalize_username(value: str | None) -> str:
     return (value or "").strip().lstrip("@").lower()
 
-
 def is_admin_user(tg_user: dict) -> bool:
     uid = str(tg_user.get("id") or "").strip()
     uname = normalize_username(tg_user.get("username"))
-
     allowed_ids = {x for x in (ADMIN_USER_ID, ADMIN_CHAT_ID) if x.lstrip("-").isdigit()}
     if allowed_ids and uid in allowed_ids:
         return True
     return bool(ADMIN_USERNAME and uname == ADMIN_USERNAME)
-
 
 def verify_init_data(init_data: str) -> dict:
     if not init_data:
@@ -136,29 +76,24 @@ def verify_init_data(init_data: str) -> dict:
     received_hash = pairs.pop("hash", None)
     if not received_hash:
         raise HTTPException(401, "Missing hash")
-
     data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
     secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
     computed_hash = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(computed_hash, received_hash):
         raise HTTPException(403, "Invalid init_data signature")
-
     auth_date = int(pairs.get("auth_date", "0") or "0")
     if time.time() - auth_date > MAX_INIT_DATA_AGE_SEC:
         raise HTTPException(401, "Expired init_data")
-
     user_raw = pairs.get("user")
     if not user_raw:
         raise HTTPException(401, "Missing user in init_data")
     return json.loads(user_raw)
-
 
 def require_tretyi23(init_data: str) -> dict:
     user = verify_init_data(init_data)
     if not is_admin_user(user):
         raise HTTPException(403, "Доступ только для администратора")
     return user
-
 
 def send_telegram(method: str, payload: dict) -> dict | None:
     try:
@@ -169,16 +104,13 @@ def send_telegram(method: str, payload: dict) -> dict | None:
         print("Telegram API error:", exc)
         return None
 
-
 def register_webhook_on_startup() -> None:
     if not AUTO_SET_WEBHOOK or not WEBHOOK_URL:
         return
     payload = {"url": WEBHOOK_URL}
     if WEBHOOK_SECRET:
         payload["secret_token"] = WEBHOOK_SECRET
-    res = send_telegram("setWebhook", payload)
-    print("setWebhook result:", res)
-
+    print("setWebhook result:", send_telegram("setWebhook", payload))
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
@@ -186,118 +118,54 @@ async def lifespan(_: FastAPI):
     register_webhook_on_startup()
     yield
 
-
 app = FastAPI(lifespan=lifespan)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
 def is_channel_member(chat_id: str, user_id: int) -> bool:
     data = send_telegram("getChatMember", {"chat_id": chat_id, "user_id": user_id})
     if not data or not data.get("ok"):
         return False
-    status = (data.get("result") or {}).get("status")
-    return status in {"member", "administrator", "creator"}
-
+    return (data.get("result") or {}).get("status") in {"member", "administrator", "creator"}
 
 def load_user_locked(conn: sqlite3.Connection, uid: str, uname: str = "") -> dict:
     row = conn.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone()
     if row is None:
-        conn.execute(
-            "INSERT INTO users (user_id, username, referrer_id, balance, hold, pending_rewards_json, last_task_at) VALUES (?, ?, '', 0, 0, '[]', 0)",
-            (uid, uname),
-        )
+        conn.execute("INSERT INTO users (user_id, username, referrer_id, balance, hold, pending_rewards_json, last_task_at) VALUES (?, ?, '', 0, 0, '[]', 0)", (uid, uname))
         row = conn.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone()
-
     pending = json.loads(row["pending_rewards_json"] or "[]")
     username = uname or row["username"] or ""
     if uname and uname != row["username"]:
         conn.execute("UPDATE users SET username = ? WHERE user_id = ?", (uname, uid))
-
-    return {
-        "user_id": uid,
-        "username": username,
-        "referrer_id": row["referrer_id"] or "",
-        "balance": int(row["balance"]),
-        "hold": int(row["hold"]),
-        "pending_rewards": pending,
-        "last_task_at": float(row["last_task_at"] or 0),
-    }
-
+    return {"user_id": uid, "username": username, "referrer_id": row["referrer_id"] or "", "balance": int(row["balance"]), "hold": int(row["hold"]), "pending_rewards": pending, "last_task_at": float(row["last_task_at"] or 0)}
 
 def save_user_locked(conn: sqlite3.Connection, u: dict) -> None:
-    conn.execute(
-        """
-        UPDATE users
-        SET username = ?, referrer_id = ?, balance = ?, hold = ?, pending_rewards_json = ?, last_task_at = ?
-        WHERE user_id = ?
-        """,
-        (
-            u.get("username", ""),
-            u.get("referrer_id", ""),
-            int(u.get("balance", 0)),
-            int(u.get("hold", 0)),
-            json.dumps(u.get("pending_rewards") or []),
-            float(u.get("last_task_at", 0)),
-            u["user_id"],
-        ),
-    )
-
+    conn.execute("UPDATE users SET username = ?, referrer_id = ?, balance = ?, hold = ?, pending_rewards_json = ?, last_task_at = ? WHERE user_id = ?", (u.get("username", ""), u.get("referrer_id", ""), int(u.get("balance", 0)), int(u.get("hold", 0)), json.dumps(u.get("pending_rewards") or []), float(u.get("last_task_at", 0)), u["user_id"]))
 
 def release_matured_rewards(u: dict, now: float | None = None) -> int:
     now = time.time() if now is None else now
-    pending = u.get("pending_rewards") or []
-    still_locked = []
-    released_total = 0
-
-    for entry in pending:
-        amt = int(entry.get("amount", 0))
-        release_at = float(entry.get("release_at", 0))
+    still_locked, released_total = [], 0
+    for entry in u.get("pending_rewards") or []:
+        amt, release_at = int(entry.get("amount", 0)), float(entry.get("release_at", 0))
         if amt <= 0:
             continue
         if release_at <= now:
             released_total += amt
         else:
             still_locked.append({"amount": amt, "release_at": release_at})
-
     if released_total > 0:
         u["pending_rewards"] = still_locked
         u["hold"] = max(0, int(u.get("hold", 0)) - released_total)
         u["balance"] = int(u.get("balance", 0)) + released_total
-
     return released_total
-
 
 def next_reward_release_at(u: dict) -> float | None:
     pending = u.get("pending_rewards") or []
-    if not pending:
-        return None
-    return min(float(x.get("release_at", 0)) for x in pending if int(x.get("amount", 0)) > 0)
-
+    return min((float(x.get("release_at", 0)) for x in pending if int(x.get("amount", 0)) > 0), default=None)
 
 def build_user_tasks(conn: sqlite3.Connection, uid: str) -> list[dict]:
-    rows = conn.execute(
-        "SELECT task_id, status, time_label FROM user_tasks WHERE user_id = ?",
-        (uid,),
-    ).fetchall()
+    rows = conn.execute("SELECT task_id, status, time_label FROM user_tasks WHERE user_id = ?", (uid,)).fetchall()
     progress_map = {int(r["task_id"]): {"status": r["status"], "time": r["time_label"]} for r in rows}
-
-    result = []
-    for t in TASKS:
-        progress = progress_map.get(t["id"], {})
-        result.append({
-            **t,
-            "status": progress.get("status", "todo"),
-            "time": progress.get("time", t["time"]),
-        })
-    return result
-
+    return [{**t, "status": progress_map.get(t["id"], {}).get("status", "todo"), "time": progress_map.get(t["id"], {}).get("time", t["time"])} for t in TASKS]
 
 def decide_withdrawal_locked(conn: sqlite3.Connection, req_id: str, action: str) -> tuple[str, str, str]:
     row = conn.execute("SELECT * FROM withdrawals WHERE id = ?", (req_id,)).fetchone()
@@ -305,38 +173,30 @@ def decide_withdrawal_locked(conn: sqlite3.Connection, req_id: str, action: str)
         raise HTTPException(404, "Заявка не найдена")
     if row["status"] != "pending":
         raise HTTPException(409, "Заявка уже обработана")
-
     u = load_user_locked(conn, row["user_id"], row["username"] or "")
     amount = int(row["amount"])
     if action == "approve":
         u["hold"] = max(0, u["hold"] - amount)
-        status = "approved"
-        msg = f"Заявка #{req_id} на {amount} ★ одобрена."
+        status, msg = "approved", f"Заявка #{req_id} на {amount} ★ одобрена."
     elif action == "reject":
         u["hold"] = max(0, u["hold"] - amount)
         u["balance"] += amount
-        status = "rejected"
-        msg = f"Заявка #{req_id} на {amount} ★ отклонена, звёзды возвращены."
+        status, msg = "rejected", f"Заявка #{req_id} на {amount} ★ отклонена, звёзды возвращены."
     else:
         raise HTTPException(400, "Неизвестное действие")
-
     save_user_locked(conn, u)
     conn.execute("UPDATE withdrawals SET status = ? WHERE id = ?", (status, req_id))
     return status, msg, row["user_id"]
-
-
 @app.post("/webhook")
 async def telegram_webhook(request: Request):
     if WEBHOOK_SECRET:
         header_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
         if not hmac.compare_digest(header_secret, WEBHOOK_SECRET):
             raise HTTPException(403, "Invalid webhook secret")
-
     try:
         update = await request.json()
     except Exception:
         raise HTTPException(400, "Invalid JSON")
-
     if not isinstance(update, dict):
         raise HTTPException(400, "Invalid update payload")
 
@@ -349,23 +209,17 @@ async def telegram_webhook(request: Request):
         chat_id = (msg_obj.get("chat") or {}).get("id")
         message_id = msg_obj.get("message_id")
         orig_text = msg_obj.get("text") or ""
-
         if data == "rules":
             if chat_id is not None:
                 send_telegram("sendMessage", {"chat_id": chat_id, "text": RULES_TEXT})
             send_telegram("answerCallbackQuery", {"callback_query_id": cb_id})
             return {"ok": True}
-
         if data.startswith("wd:"):
             parts = data.split(":")
             if len(parts) == 3:
                 _, action, req_id = parts
                 if not is_admin_user(from_user):
-                    send_telegram("answerCallbackQuery", {
-                        "callback_query_id": cb_id,
-                        "text": "Нет прав администратора",
-                        "show_alert": True,
-                    })
+                    send_telegram("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Нет прав администратора", "show_alert": True})
                     return {"ok": True}
                 try:
                     with STATE_LOCK, get_db() as conn:
@@ -373,98 +227,63 @@ async def telegram_webhook(request: Request):
                     send_telegram("sendMessage", {"chat_id": target_uid, "text": user_msg})
                     if chat_id is not None and message_id is not None:
                         label = "ОДОБРЕНО" if status == "approved" else "ОТКЛОНЕНО"
-                        send_telegram("editMessageText", {
-                            "chat_id": chat_id,
-                            "message_id": message_id,
-                            "text": f"{orig_text}\n\nСтатус: {label}",
-                        })
-                    send_telegram("answerCallbackQuery", {
-                        "callback_query_id": cb_id,
-                        "text": user_msg,
-                    })
+                        send_telegram("editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": f"{orig_text}\n\nСтатус: {label}"})
+                    send_telegram("answerCallbackQuery", {"callback_query_id": cb_id, "text": user_msg})
                 except HTTPException as exc:
-                    send_telegram("answerCallbackQuery", {
-                        "callback_query_id": cb_id,
-                        "text": str(exc.detail),
-                        "show_alert": True,
-                    })
+                    send_telegram("answerCallbackQuery", {"callback_query_id": cb_id, "text": str(exc.detail), "show_alert": True})
                 return {"ok": True}
-
         send_telegram("answerCallbackQuery", {"callback_query_id": cb_id})
         return {"ok": True}
 
     message = update.get("message") or update.get("edited_message")
     if not message:
         return {"ok": True}
-
     text = (message.get("text") or "").strip()
     chat_id = (message.get("chat") or {}).get("id")
     from_user = message.get("from") or {}
     uid = str(from_user.get("id") or "")
     uname = normalize_username(from_user.get("username"))
-
     if not uid or chat_id is None:
         return {"ok": True}
 
     if text.startswith("/start"):
         parts = text.split(maxsplit=1)
         payload_arg = parts[1].strip() if len(parts) > 1 else ""
-        ref_uid = ""
-        if payload_arg.startswith("ref_"):
-            candidate = payload_arg[4:].strip()
-            if candidate.isdigit() and candidate != uid:
-                ref_uid = candidate
-
+        ref_uid = payload_arg[4:].strip() if payload_arg.startswith("ref_") and payload_arg[4:].strip().isdigit() and payload_arg[4:].strip() != uid else ""
         with STATE_LOCK, get_db() as conn:
             u = load_user_locked(conn, uid, uname)
             if ref_uid and not u.get("referrer_id"):
                 u["referrer_id"] = ref_uid
                 save_user_locked(conn, u)
-
-        reply_text = (
-            "Krono Stars\n\n"
-            "Зарабатывай ★ за задания и приглашения.\n"
-            "Канал: @krono_stars_channel\n"
-            "Поддержка: @Krono_Stars_support"
-        )
+        winter_note = " · ❄ Winter Edition" if WINTER_THEME else ""
+        reply_text = f"Krono Stars{winter_note}\n\nЗарабатывай ★ за задания и приглашения.\nКанал: @krono_stars_channel\nПоддержка: @Krono_Stars_support"
         rows = []
         if WEBAPP_URL:
             rows.append([{"text": "Открыть Krono Stars", "web_app": {"url": WEBAPP_URL}}])
-        rows.append([
-            {"text": "Канал ↗", "url": "https://t.me/krono_stars_channel"},
-            {"text": "Поддержка ↗", "url": "https://t.me/Krono_Stars_support"},
-        ])
+        rows.append([{"text": "Канал ↗", "url": "https://t.me/krono_stars_channel"}, {"text": "Поддержка ↗", "url": "https://t.me/Krono_Stars_support"}])
         rows.append([{"text": "Правила", "callback_data": "rules"}])
-        send_telegram("sendMessage", {
-            "chat_id": chat_id,
-            "text": reply_text,
-            "reply_markup": {"inline_keyboard": rows},
-        })
-
+        send_telegram("sendMessage", {"chat_id": chat_id, "text": reply_text, "reply_markup": {"inline_keyboard": rows}})
     return {"ok": True}
+
 class WithdrawReq(BaseModel):
     amount: int
     init_data: str
     idempotency_key: str | None = None
     mode: str | None = None
 
-
 class SetBalanceReq(BaseModel):
     target: str
     balance: int
     init_data: str
 
-
 class DecideReq(BaseModel):
     action: str
     init_data: str
-
 
 class TaskCheckReq(BaseModel):
     task_id: int
     init_data: str = ""
     user_id: str | None = None
-
 
 @app.get("/bootstrap")
 def bootstrap(init_data: str = "", user_id: str = "", username: str = ""):
@@ -472,181 +291,87 @@ def bootstrap(init_data: str = "", user_id: str = "", username: str = ""):
     uid = str(tg_user["id"])
     uname = normalize_username(tg_user.get("username"))
     now = time.time()
-
     with STATE_LOCK, get_db() as conn:
         u = load_user_locked(conn, uid, uname)
         if release_matured_rewards(u, now) > 0:
             save_user_locked(conn, u)
-        wd_rows = conn.execute(
-            "SELECT id, user_id, username, amount, mode, status FROM withdrawals WHERE user_id = ?",
-            (uid,),
-        ).fetchall()
+        wd_rows = conn.execute("SELECT id, user_id, username, amount, mode, status FROM withdrawals WHERE user_id = ?", (uid,)).fetchall()
         user_items = [dict(r) for r in wd_rows]
-        balance = u["balance"]
-        hold = u["hold"]
-        release_at = next_reward_release_at(u)
-        last_task_at = u.get("last_task_at", 0)
+        balance, hold, release_at, last_task_at = u["balance"], u["hold"], next_reward_release_at(u), u.get("last_task_at", 0)
         tasks = build_user_tasks(conn, uid)
-
-    return {
-        "balance": balance,
-        "hold": hold,
-        "hold_release_at": release_at,
-        "last_task_at": last_task_at,
-        "task_hold_hours": 48,
-        "is_admin": is_admin_user(tg_user),
-        "tasks": tasks,
-        "withdrawals": list(reversed(user_items)),
-        "leaders": {"all": [], "week": []},
-    }
-
+    return {"theme": "winter" if WINTER_THEME else "default", "balance": balance, "hold": hold, "hold_release_at": release_at, "last_task_at": last_task_at, "task_hold_hours": 48, "is_admin": is_admin_user(tg_user), "tasks": tasks, "withdrawals": list(reversed(user_items)), "leaders": {"all": [], "week": []}}
 
 @app.get("/leaders")
 def leaders(period: str = "all"):
-    now = time.time()
-    rows = []
+    now, rows = time.time(), []
     with STATE_LOCK, get_db() as conn:
-        user_rows = conn.execute("SELECT * FROM users").fetchall()
-        for r in user_rows:
-            u = {
-                "user_id": r["user_id"],
-                "username": r["username"],
-                "balance": int(r["balance"]),
-                "hold": int(r["hold"]),
-                "pending_rewards": json.loads(r["pending_rewards_json"] or "[]"),
-                "last_task_at": float(r["last_task_at"] or 0),
-            }
+        for r in conn.execute("SELECT * FROM users").fetchall():
+            u = {"user_id": r["user_id"], "username": r["username"], "balance": int(r["balance"]), "hold": int(r["hold"]), "pending_rewards": json.loads(r["pending_rewards_json"] or "[]"), "last_task_at": float(r["last_task_at"] or 0)}
             if release_matured_rewards(u, now) > 0:
                 save_user_locked(conn, u)
             stars = int(u["balance"]) + int(u["hold"])
             if stars > 0:
                 rows.append({"name": u.get("username") or u["user_id"], "stars": stars})
-
     rows.sort(key=lambda x: x["stars"], reverse=True)
     for i, r in enumerate(rows[:20], start=1):
         r["rank"] = i
     return {"rows": rows[:20]}
 
-
 @app.post("/tasks/check")
 def check_task(req: TaskCheckReq):
     tg_user = verify_init_data(req.init_data)
-    uid = str(tg_user["id"])
-    uname = normalize_username(tg_user.get("username"))
+    uid, uname = str(tg_user["id"]), normalize_username(tg_user.get("username"))
     task = next((t for t in TASKS if t["id"] == req.task_id), None)
     if not task:
         raise HTTPException(404, "Задание не найдено")
-
     now = time.time()
     with STATE_LOCK, get_db() as conn:
         u = load_user_locked(conn, uid, uname)
         if release_matured_rewards(u, now) > 0:
             save_user_locked(conn, u)
-        existing = conn.execute(
-            "SELECT status, time_label FROM user_tasks WHERE user_id = ? AND task_id = ?",
-            (uid, task["id"]),
-        ).fetchone()
+        existing = conn.execute("SELECT status, time_label FROM user_tasks WHERE user_id = ? AND task_id = ?", (uid, task["id"])).fetchone()
         if existing and existing["status"] == "done":
-            return {
-                "status": "done",
-                "time": "выполнено",
-                "balance": u["balance"],
-                "hold": u["hold"],
-                "hold_release_at": next_reward_release_at(u),
-                "message": "Уже засчитано",
-            }
-
-    subscribed = is_channel_member(task["chat_id"], int(tg_user["id"]))
-    if not subscribed:
+            return {"status": "done", "time": "выполнено", "balance": u["balance"], "hold": u["hold"], "hold_release_at": next_reward_release_at(u), "message": "Уже засчитано"}
+    if not is_channel_member(task["chat_id"], int(tg_user["id"])):
         return {"status": "todo", "time": "нет подписки", "message": "Сначала подпишись на канал"}
-
     reward = int(task.get("reward", 0))
     with STATE_LOCK, get_db() as conn:
         u = load_user_locked(conn, uid, uname)
         release_matured_rewards(u, now)
-        existing = conn.execute(
-            "SELECT status, time_label FROM user_tasks WHERE user_id = ? AND task_id = ?",
-            (uid, task["id"]),
-        ).fetchone()
+        existing = conn.execute("SELECT status, time_label FROM user_tasks WHERE user_id = ? AND task_id = ?", (uid, task["id"])).fetchone()
         if existing and existing["status"] == "done":
             save_user_locked(conn, u)
-            return {
-                "status": "done",
-                "time": "выполнено",
-                "balance": u["balance"],
-                "hold": u["hold"],
-                "hold_release_at": next_reward_release_at(u),
-                "message": "Уже засчитано",
-            }
-
+            return {"status": "done", "time": "выполнено", "balance": u["balance"], "hold": u["hold"], "hold_release_at": next_reward_release_at(u), "message": "Уже засчитано"}
         u["last_task_at"] = now
-        release_at = now + TASK_HOLD_SECONDS
-
         if reward > 0:
             u["hold"] += reward
-            u["pending_rewards"].append({"amount": reward, "release_at": release_at})
+            u["pending_rewards"].append({"amount": reward, "release_at": now + TASK_HOLD_SECONDS})
         save_user_locked(conn, u)
-
         if task.get("kind") == "subscribe_react":
             status_val, time_label = "hold", "холд 48ч"
             msg = f"+{reward} ★ в холде на 48 часов" if reward > 0 else "Подписка есть, проверка реакций"
         else:
             status_val, time_label = "done", "готово"
             msg = f"+{reward} ★ отправлено в холд на 48ч" if reward > 0 else "Канал открыт"
-
-        conn.execute(
-            """
-            INSERT INTO user_tasks (user_id, task_id, status, time_label)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(user_id, task_id) DO UPDATE SET status = excluded.status, time_label = excluded.time_label
-            """,
-            (uid, task["id"], status_val, time_label),
-        )
-
-        return {
-            "status": status_val,
-            "time": time_label,
-            "balance": u["balance"],
-            "hold": u["hold"],
-            "hold_release_at": next_reward_release_at(u),
-            "message": msg,
-        }
-
+        conn.execute("INSERT INTO user_tasks (user_id, task_id, status, time_label) VALUES (?, ?, ?, ?) ON CONFLICT(user_id, task_id) DO UPDATE SET status = excluded.status, time_label = excluded.time_label", (uid, task["id"], status_val, time_label))
+        return {"status": status_val, "time": time_label, "balance": u["balance"], "hold": u["hold"], "hold_release_at": next_reward_release_at(u), "message": msg}
 
 @app.post("/withdraw")
 def create_withdraw(req: WithdrawReq):
     tg_user = verify_init_data(req.init_data)
-    uid = str(tg_user["id"])
-    uname = normalize_username(tg_user.get("username"))
-    now = time.time()
-
+    uid, uname, now = str(tg_user["id"]), normalize_username(tg_user.get("username")), time.time()
     with STATE_LOCK, get_db() as conn:
         if req.idempotency_key:
-            idem_row = conn.execute(
-                "SELECT request_id FROM idempotency WHERE idem_key = ?",
-                (req.idempotency_key,),
-            ).fetchone()
+            idem_row = conn.execute("SELECT request_id FROM idempotency WHERE idem_key = ?", (req.idempotency_key,)).fetchone()
             if idem_row:
-                wd_row = conn.execute(
-                    "SELECT id, user_id, username, amount, mode, status FROM withdrawals WHERE id = ?",
-                    (idem_row["request_id"],),
-                ).fetchone()
+                wd_row = conn.execute("SELECT id, user_id, username, amount, mode, status FROM withdrawals WHERE id = ?", (idem_row["request_id"],)).fetchone()
                 u = load_user_locked(conn, uid, uname)
                 if release_matured_rewards(u, now) > 0:
                     save_user_locked(conn, u)
-                return {
-                    "ok": True,
-                    "balance": u["balance"],
-                    "hold": u["hold"],
-                    "hold_release_at": next_reward_release_at(u),
-                    "request": dict(wd_row) if wd_row else None,
-                }
-
+                return {"ok": True, "balance": u["balance"], "hold": u["hold"], "hold_release_at": next_reward_release_at(u), "request": dict(wd_row) if wd_row else None}
         u = load_user_locked(conn, uid, uname)
         release_matured_rewards(u, now)
-
         is_nft_all = req.mode == "nft_all" or int(req.amount) >= NFT_MIN_BALANCE
-
         if is_nft_all:
             if u["balance"] < NFT_MIN_BALANCE:
                 raise HTTPException(400, f"Для NFT нужно минимум {NFT_MIN_BALANCE} ★ на доступном балансе")
@@ -657,96 +382,45 @@ def create_withdraw(req: WithdrawReq):
             if u["balance"] < req.amount:
                 raise HTTPException(400, "Недостаточно звёзд на доступном балансе (часть может быть в холде 48ч)")
             withdraw_amount = int(req.amount)
-
         u["balance"] -= withdraw_amount
         u["hold"] += withdraw_amount
         save_user_locked(conn, u)
-
         req_id = uuid.uuid4().hex[:8]
         tier_note = " (NFT / ВЕСЬ БАЛАНС)" if is_nft_all else ""
-        item = {
-            "id": req_id,
-            "user_id": uid,
-            "username": uname,
-            "amount": withdraw_amount,
-            "mode": "nft_all" if is_nft_all else "tier",
-            "status": "pending",
-        }
-        conn.execute(
-            "INSERT INTO withdrawals (id, user_id, username, amount, mode, status) VALUES (?, ?, ?, ?, ?, ?)",
-            (req_id, uid, uname, withdraw_amount, item["mode"], "pending"),
-        )
+        item = {"id": req_id, "user_id": uid, "username": uname, "amount": withdraw_amount, "mode": "nft_all" if is_nft_all else "tier", "status": "pending"}
+        conn.execute("INSERT INTO withdrawals (id, user_id, username, amount, mode, status) VALUES (?, ?, ?, ?, ?, ?)", (req_id, uid, uname, withdraw_amount, item["mode"], "pending"))
         if req.idempotency_key:
-            conn.execute(
-                "INSERT OR IGNORE INTO idempotency (idem_key, request_id) VALUES (?, ?)",
-                (req.idempotency_key, req_id),
-            )
-
-        balance_after = u["balance"]
-        hold_after = u["hold"]
-        release_at = next_reward_release_at(u)
-
-    send_telegram("sendMessage", {
-        "chat_id": ADMIN_CHAT_ID,
-        "text": (
-            f"Заявка на вывод #{req_id}{tier_note}\n"
-            f"Пользователь: @{uname or uid}\n"
-            f"Сумма к списанию: {withdraw_amount} ★"
-        ),
-        "reply_markup": {
-            "inline_keyboard": [[
-                {"text": "Одобрить", "callback_data": f"wd:approve:{req_id}"},
-                {"text": "Отклонить", "callback_data": f"wd:reject:{req_id}"},
-            ]]
-        },
-    })
-    return {
-        "ok": True,
-        "balance": balance_after,
-        "hold": hold_after,
-        "hold_release_at": release_at,
-        "request": item,
-    }
-
+            conn.execute("INSERT OR IGNORE INTO idempotency (idem_key, request_id) VALUES (?, ?)", (req.idempotency_key, req_id))
+        balance_after, hold_after, release_at = u["balance"], u["hold"], next_reward_release_at(u)
+    send_telegram("sendMessage", {"chat_id": ADMIN_CHAT_ID, "text": f"Заявка на вывод #{req_id}{tier_note}\nПользователь: @{uname or uid}\nСумма к списанию: {withdraw_amount} ★", "reply_markup": {"inline_keyboard": [[{"text": "Одобрить", "callback_data": f"wd:approve:{req_id}"}, {"text": "Отклонить", "callback_data": f"wd:reject:{req_id}"}]]}})
+    return {"ok": True, "balance": balance_after, "hold": hold_after, "hold_release_at": release_at, "request": item}
 
 @app.post("/admin/set-balance")
 def admin_set_balance(req: SetBalanceReq):
     require_tretyi23(req.init_data)
     if req.balance < 0:
         raise HTTPException(400, "Баланс не может быть отрицательным")
-
     target_key = normalize_username(req.target)
     with STATE_LOCK, get_db() as conn:
-        found_uid = req.target.strip()
-        row = conn.execute(
-            "SELECT user_id FROM users WHERE user_id = ? OR lower(username) = ?",
-            (target_key, target_key),
-        ).fetchone()
-        if row:
-            found_uid = row["user_id"]
-
+        row = conn.execute("SELECT user_id FROM users WHERE user_id = ? OR lower(username) = ?", (target_key, target_key)).fetchone()
+        found_uid = row["user_id"] if row else req.target.strip()
         u = load_user_locked(conn, found_uid, target_key)
         u["balance"] = int(req.balance)
         save_user_locked(conn, u)
         balance_val = u["balance"]
-
     return {"ok": True, "user_id": found_uid, "balance": balance_val, "message": f"Баланс установлен: {balance_val} ★"}
-
 
 @app.get("/admin/withdrawals")
 def list_admin_withdrawals(init_data: str = ""):
     require_tretyi23(init_data)
     with STATE_LOCK, get_db() as conn:
-        rows = conn.execute("SELECT id, user_id, username, amount, mode, status FROM withdrawals").fetchall()
-        items = [dict(r) for r in rows]
+        items = [dict(r) for r in conn.execute("SELECT id, user_id, username, amount, mode, status FROM withdrawals").fetchall()]
     return {"items": items}
-
 
 @app.post("/admin/withdrawals/{req_id}/decide")
 def decide_withdraw(req_id: str, req: DecideReq):
     require_tretyi23(req.init_data)
     with STATE_LOCK, get_db() as conn:
         status, msg, user_id = decide_withdrawal_locked(conn, req_id, req.action)
-
     send_telegram("sendMessage", {"chat_id": user_id, "text": msg})
     return {"ok": True, "status": status, "message": msg}
