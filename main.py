@@ -5,6 +5,7 @@ import os
 import time
 import uuid
 from urllib.parse import parse_qsl
+
 import httpx
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -21,8 +22,10 @@ app.add_middleware(
 )
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-ADMIN_CHAT_ID = os.environ["ADMIN_CHAT_ID"]
-ADMIN_USERNAME = "tretyi23"
+ADMIN_CHAT_ID = os.environ["ADMIN_CHAT_ID"].strip()
+ADMIN_USER_ID = os.environ.get("ADMIN_USER_ID", "").strip()
+ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "tretyi23").strip().lstrip("@").lower()
+ALLOWED_WITHDRAW_TIERS = {15, 25, 50, 100, 500}
 MAX_INIT_DATA_AGE_SEC = 86400
 
 USERS = {}
@@ -51,6 +54,16 @@ def normalize_username(value: str | None) -> str:
     return (value or "").strip().lstrip("@").lower()
 
 
+def is_admin_user(tg_user: dict) -> bool:
+    uid = str(tg_user.get("id") or "").strip()
+    uname = normalize_username(tg_user.get("username"))
+
+    allowed_ids = {x for x in (ADMIN_USER_ID, ADMIN_CHAT_ID) if x.lstrip("-").isdigit()}
+    if allowed_ids and uid in allowed_ids:
+        return True
+    return bool(ADMIN_USERNAME and uname == ADMIN_USERNAME)
+
+
 def verify_init_data(init_data: str) -> dict:
     if not init_data:
         raise HTTPException(401, "Missing init_data")
@@ -77,8 +90,8 @@ def verify_init_data(init_data: str) -> dict:
 
 def require_tretyi23(init_data: str) -> dict:
     user = verify_init_data(init_data)
-    if normalize_username(user.get("username")) != ADMIN_USERNAME:
-        raise HTTPException(403, "Доступ только для @Tretyi23")
+    if not is_admin_user(user):
+        raise HTTPException(403, "Доступ только для администратора")
     return user
 
 
@@ -147,7 +160,7 @@ def bootstrap(init_data: str = "", user_id: str = "", username: str = ""):
     return {
         "balance": u["balance"],
         "hold": u["hold"],
-        "is_admin": uname == ADMIN_USERNAME,
+        "is_admin": is_admin_user(tg_user),
         "tasks": build_user_tasks(uid),
         "withdrawals": list(reversed(user_items)),
         "leaders": {"all": [], "week": []},
@@ -214,7 +227,7 @@ def check_task(req: TaskCheckReq):
 
 @app.post("/withdraw")
 def create_withdraw(req: WithdrawReq):
-    if req.amount not in {15, 25, 50, 100}:
+    if req.amount not in ALLOWED_WITHDRAW_TIERS:
         raise HTTPException(400, "Недопустимый пакет")
     tg_user = verify_init_data(req.init_data)
     uid = str(tg_user["id"])
@@ -223,7 +236,7 @@ def create_withdraw(req: WithdrawReq):
     if req.idempotency_key and req.idempotency_key in IDEMPOTENCY:
         existing_id = IDEMPOTENCY[req.idempotency_key]
         item = WITHDRAWALS[existing_id]
-        u = USERS[uid]
+        u = USERS.setdefault(uid, {"balance": 0, "hold": 0, "username": uname})
         return {"ok": True, "balance": u["balance"], "hold": u["hold"], "request": item}
 
     u = USERS.setdefault(uid, {"balance": 0, "hold": 0, "username": uname})
@@ -234,6 +247,7 @@ def create_withdraw(req: WithdrawReq):
     u["hold"] += req.amount
 
     req_id = uuid.uuid4().hex[:8]
+    tier_note = " (NFT / крупный тир)" if req.amount >= 500 else ""
     item = {"id": req_id, "user_id": uid, "username": uname, "amount": req.amount, "status": "pending"}
     WITHDRAWALS[req_id] = item
     if req.idempotency_key:
@@ -241,7 +255,7 @@ def create_withdraw(req: WithdrawReq):
 
     send_telegram("sendMessage", {
         "chat_id": ADMIN_CHAT_ID,
-        "text": f"Заявка на вывод #{req_id}\nПользователь: @{uname or uid}\nСумма: {req.amount} ★",
+        "text": f"Заявка на вывод #{req_id}{tier_note}\nПользователь: @{uname or uid}\nСумма: {req.amount} ★",
         "reply_markup": {
             "inline_keyboard": [[
                 {"text": "Одобрить", "callback_data": f"wd:approve:{req_id}"},
@@ -285,7 +299,7 @@ def decide_withdraw(req_id: str, req: DecideReq):
     if item["status"] != "pending":
         raise HTTPException(409, "Заявка уже обработана")
 
-    u = USERS[item["user_id"]]
+    u = USERS.setdefault(item["user_id"], {"balance": 0, "hold": 0, "username": item.get("username", "")})
     if req.action == "approve":
         u["hold"] = max(0, u["hold"] - item["amount"])
         item["status"] = "approved"
