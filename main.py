@@ -47,6 +47,15 @@ TASKS = [
     },
 ]
 
+RULES_TEXT = (
+    "Правила Krono Stars\n\n"
+    "1. Переход в канал @krono_stars_channel — информационный, звёзды за него не начисляются.\n"
+    "2. Награды за задания и рефералов проходят проверку и холд (антифрод).\n"
+    "3. За накрутку, мультиаккаунты и обход проверок начисляются страйки (лимит — 3/3).\n"
+    "4. Доступные пакеты вывода подарками: 15, 25, 50 и 100 ★ (при отсутствии нарушений).\n"
+    "5. По спорным ситуациям: @Krono_Stars_support"
+)
+
 
 @contextmanager
 def get_db():
@@ -341,6 +350,12 @@ async def telegram_webhook(request: Request):
         message_id = msg_obj.get("message_id")
         orig_text = msg_obj.get("text") or ""
 
+        if data == "rules":
+            if chat_id is not None:
+                send_telegram("sendMessage", {"chat_id": chat_id, "text": RULES_TEXT})
+            send_telegram("answerCallbackQuery", {"callback_query_id": cb_id})
+            return {"ok": True}
+
         if data.startswith("wd:"):
             parts = data.split(":")
             if len(parts) == 3:
@@ -407,17 +422,24 @@ async def telegram_webhook(request: Request):
                 save_user_locked(conn, u)
 
         reply_text = (
-            "Добро пожаловать в Krono Stars.\n"
-            "Выполняй задания, приглашай друзей и следи за балансом в мини-приложении."
+            "Krono Stars\n\n"
+            "Зарабатывай ★ за задания и приглашения.\n"
+            "Канал: @krono_stars_channel\n"
+            "Поддержка: @Krono_Stars_support"
         )
-        payload = {"chat_id": chat_id, "text": reply_text}
+        rows = []
         if WEBAPP_URL:
-            payload["reply_markup"] = {
-                "inline_keyboard": [[
-                    {"text": "Открыть Krono Stars", "web_app": {"url": WEBAPP_URL}}
-                ]]
-            }
-        send_telegram("sendMessage", payload)
+            rows.append([{"text": "Открыть Krono Stars", "web_app": {"url": WEBAPP_URL}}])
+        rows.append([
+            {"text": "Канал ↗", "url": "https://t.me/krono_stars_channel"},
+            {"text": "Поддержка ↗", "url": "https://t.me/Krono_Stars_support"},
+        ])
+        rows.append([{"text": "Правила", "callback_data": "rules"}])
+        send_telegram("sendMessage", {
+            "chat_id": chat_id,
+            "text": reply_text,
+            "reply_markup": {"inline_keyboard": rows},
+        })
 
     return {"ok": True}
 class WithdrawReq(BaseModel):
