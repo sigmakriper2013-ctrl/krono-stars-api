@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import json
 import os
+import threading
 import time
 import uuid
 from urllib.parse import parse_qsl
@@ -29,6 +30,7 @@ ALLOWED_WITHDRAW_TIERS = {15, 25, 50, 100}
 NFT_MIN_BALANCE = 500
 MAX_INIT_DATA_AGE_SEC = 86400
 
+STATE_LOCK = threading.Lock()
 USERS = {}
 WITHDRAWALS = {}
 IDEMPOTENCY = {}
@@ -155,25 +157,32 @@ def bootstrap(init_data: str = "", user_id: str = "", username: str = ""):
     tg_user = verify_init_data(init_data)
     uid = str(tg_user["id"])
     uname = normalize_username(tg_user.get("username"))
-    u = USERS.setdefault(uid, {"balance": 0, "hold": 0, "username": uname})
-    if uname:
-        u["username"] = uname
-    user_items = [w for w in WITHDRAWALS.values() if w["user_id"] == uid]
+    with STATE_LOCK:
+        u = USERS.setdefault(uid, {"balance": 0, "hold": 0, "username": uname})
+        if uname:
+            u["username"] = uname
+        user_items = [dict(w) for w in WITHDRAWALS.values() if w["user_id"] == uid]
+        balance = u["balance"]
+        hold = u["hold"]
+        tasks = build_user_tasks(uid)
     return {
-        "balance": u["balance"],
-        "hold": u["hold"],
+        "balance": balance,
+        "hold": hold,
         "is_admin": is_admin_user(tg_user),
-        "tasks": build_user_tasks(uid),
+        "tasks": tasks,
         "withdrawals": list(reversed(user_items)),
         "leaders": {"all": [], "week": []},
     }
+
+
 @app.get("/leaders")
 def leaders(period: str = "all"):
-    rows = []
-    for uid, u in USERS.items():
-        stars = int(u.get("balance", 0)) + int(u.get("hold", 0))
-        if stars > 0:
-            rows.append({"name": u.get("username") or uid, "stars": stars})
+    with STATE_LOCK:
+        rows = []
+        for uid, u in USERS.items():
+            stars = int(u.get("balance", 0)) + int(u.get("hold", 0))
+            if stars > 0:
+                rows.append({"name": u.get("username") or uid, "stars": stars})
     rows.sort(key=lambda x: x["stars"], reverse=True)
     for i, r in enumerate(rows[:20], start=1):
         r["rank"] = i
@@ -189,40 +198,46 @@ def check_task(req: TaskCheckReq):
         raise HTTPException(404, "Задание не найдено")
 
     key = (uid, task["id"])
-    current = USER_TASKS.get(key, {"status": "todo"})
-    if current.get("status") == "done":
-        u = USERS.setdefault(uid, {"balance": 0, "hold": 0, "username": normalize_username(tg_user.get("username"))})
-        return {"status": "done", "time": "выполнено", "balance": u["balance"], "message": "Уже засчитано"}
+    with STATE_LOCK:
+        current = USER_TASKS.get(key, {"status": "todo"})
+        if current.get("status") == "done":
+            u = USERS.setdefault(uid, {"balance": 0, "hold": 0, "username": normalize_username(tg_user.get("username"))})
+            return {"status": "done", "time": "выполнено", "balance": u["balance"], "message": "Уже засчитано"}
 
     subscribed = is_channel_member(task["chat_id"], int(tg_user["id"]))
     if not subscribed:
         return {"status": "todo", "time": "нет подписки", "message": "Сначала подпишись на канал"}
 
-    u = USERS.setdefault(uid, {"balance": 0, "hold": 0, "username": normalize_username(tg_user.get("username"))})
     reward = int(task.get("reward", 0))
+    with STATE_LOCK:
+        current = USER_TASKS.get(key, {"status": "todo"})
+        if current.get("status") == "done":
+            u = USERS.setdefault(uid, {"balance": 0, "hold": 0, "username": normalize_username(tg_user.get("username"))})
+            return {"status": "done", "time": "выполнено", "balance": u["balance"], "message": "Уже засчитано"}
 
-    if task.get("kind") == "subscribe_react":
-        USER_TASKS[key] = {"status": "hold", "time": "проверка реакций"}
+        u = USERS.setdefault(uid, {"balance": 0, "hold": 0, "username": normalize_username(tg_user.get("username"))})
+        if task.get("kind") == "subscribe_react":
+            USER_TASKS[key] = {"status": "hold", "time": "проверка реакций"}
+            if reward > 0:
+                u["hold"] += reward
+            return {
+                "status": "hold",
+                "time": "проверка реакций",
+                "balance": u["balance"],
+                "hold": u["hold"],
+                "message": "Подписка есть, награда в холде на проверке реакций",
+            }
+
+        USER_TASKS[key] = {"status": "done", "time": "готово"}
         if reward > 0:
-            u["hold"] += reward
+            u["balance"] += reward
         return {
-            "status": "hold",
-            "time": "проверка реакций",
+            "status": "done",
+            "time": "готово",
             "balance": u["balance"],
             "hold": u["hold"],
-            "message": "Подписка есть, награда в холде на проверке реакций",
+            "message": f"+{reward} ★" if reward > 0 else "Канал открыт",
         }
-
-    USER_TASKS[key] = {"status": "done", "time": "готово"}
-    if reward > 0:
-        u["balance"] += reward
-    return {
-        "status": "done",
-        "time": "готово",
-        "balance": u["balance"],
-        "hold": u["hold"],
-        "message": f"+{reward} ★" if reward > 0 else "Канал открыт",
-    }
 
 
 @app.post("/withdraw")
@@ -231,42 +246,47 @@ def create_withdraw(req: WithdrawReq):
     uid = str(tg_user["id"])
     uname = normalize_username(tg_user.get("username"))
 
-    if req.idempotency_key and req.idempotency_key in IDEMPOTENCY:
-        existing_id = IDEMPOTENCY[req.idempotency_key]
-        item = WITHDRAWALS[existing_id]
+    with STATE_LOCK:
+        if req.idempotency_key and req.idempotency_key in IDEMPOTENCY:
+            existing_id = IDEMPOTENCY[req.idempotency_key]
+            item = dict(WITHDRAWALS[existing_id])
+            u = USERS.setdefault(uid, {"balance": 0, "hold": 0, "username": uname})
+            return {"ok": True, "balance": u["balance"], "hold": u["hold"], "request": item}
+
         u = USERS.setdefault(uid, {"balance": 0, "hold": 0, "username": uname})
-        return {"ok": True, "balance": u["balance"], "hold": u["hold"], "request": item}
+        is_nft_all = req.mode == "nft_all" or int(req.amount) >= NFT_MIN_BALANCE
 
-    u = USERS.setdefault(uid, {"balance": 0, "hold": 0, "username": uname})
-    is_nft_all = req.mode == "nft_all" or int(req.amount) >= NFT_MIN_BALANCE
+        if is_nft_all:
+            if u["balance"] < NFT_MIN_BALANCE:
+                raise HTTPException(400, f"Для NFT нужно минимум {NFT_MIN_BALANCE} ★ на балансе")
+            withdraw_amount = int(u["balance"])
+        else:
+            if req.amount not in ALLOWED_WITHDRAW_TIERS:
+                raise HTTPException(400, "Недопустимый пакет")
+            if u["balance"] < req.amount:
+                raise HTTPException(400, "Недостаточно звёзд")
+            withdraw_amount = int(req.amount)
 
-    if is_nft_all:
-        if u["balance"] < NFT_MIN_BALANCE:
-            raise HTTPException(400, f"Для NFT нужно минимум {NFT_MIN_BALANCE} ★ на балансе")
-        withdraw_amount = int(u["balance"])
-    else:
-        if req.amount not in ALLOWED_WITHDRAW_TIERS:
-            raise HTTPException(400, "Недопустимый пакет")
-        if u["balance"] < req.amount:
-            raise HTTPException(400, "Недостаточно звёзд")
-        withdraw_amount = int(req.amount)
+        u["balance"] -= withdraw_amount
+        u["hold"] += withdraw_amount
 
-    u["balance"] -= withdraw_amount
-    u["hold"] += withdraw_amount
+        req_id = uuid.uuid4().hex[:8]
+        tier_note = " (NFT / ВЕСЬ БАЛАНС)" if is_nft_all else ""
+        item = {
+            "id": req_id,
+            "user_id": uid,
+            "username": uname,
+            "amount": withdraw_amount,
+            "mode": "nft_all" if is_nft_all else "tier",
+            "status": "pending",
+        }
+        WITHDRAWALS[req_id] = item
+        if req.idempotency_key:
+            IDEMPOTENCY[req.idempotency_key] = req_id
 
-    req_id = uuid.uuid4().hex[:8]
-    tier_note = " (NFT / ВЕСЬ БАЛАНС)" if is_nft_all else ""
-    item = {
-        "id": req_id,
-        "user_id": uid,
-        "username": uname,
-        "amount": withdraw_amount,
-        "mode": "nft_all" if is_nft_all else "tier",
-        "status": "pending",
-    }
-    WITHDRAWALS[req_id] = item
-    if req.idempotency_key:
-        IDEMPOTENCY[req.idempotency_key] = req_id
+        balance_after = u["balance"]
+        hold_after = u["hold"]
+        item_copy = dict(item)
 
     send_telegram("sendMessage", {
         "chat_id": ADMIN_CHAT_ID,
@@ -282,7 +302,7 @@ def create_withdraw(req: WithdrawReq):
             ]]
         },
     })
-    return {"ok": True, "balance": u["balance"], "hold": u["hold"], "request": item}
+    return {"ok": True, "balance": balance_after, "hold": hold_after, "request": item_copy}
 
 
 @app.post("/admin/set-balance")
@@ -292,44 +312,53 @@ def admin_set_balance(req: SetBalanceReq):
         raise HTTPException(400, "Баланс не может быть отрицательным")
 
     target_key = normalize_username(req.target)
-    found_uid = req.target.strip()
-    for uid, u in USERS.items():
-        if uid == target_key or normalize_username(u.get("username")) == target_key:
-            found_uid = uid
-            break
+    with STATE_LOCK:
+        found_uid = req.target.strip()
+        for uid, u in USERS.items():
+            if uid == target_key or normalize_username(u.get("username")) == target_key:
+                found_uid = uid
+                break
 
-    u = USERS.setdefault(found_uid, {"balance": 0, "hold": 0, "username": target_key})
-    u["balance"] = int(req.balance)
-    return {"ok": True, "user_id": found_uid, "balance": u["balance"], "message": f"Баланс установлен: {u['balance']} ★"}
+        u = USERS.setdefault(found_uid, {"balance": 0, "hold": 0, "username": target_key})
+        u["balance"] = int(req.balance)
+        balance_val = u["balance"]
+
+    return {"ok": True, "user_id": found_uid, "balance": balance_val, "message": f"Баланс установлен: {balance_val} ★"}
 
 
 @app.get("/admin/withdrawals")
 def list_admin_withdrawals(init_data: str = ""):
     require_tretyi23(init_data)
-    return {"items": list(WITHDRAWALS.values())}
+    with STATE_LOCK:
+        items = [dict(w) for w in WITHDRAWALS.values()]
+    return {"items": items}
 
 
 @app.post("/admin/withdrawals/{req_id}/decide")
 def decide_withdraw(req_id: str, req: DecideReq):
     require_tretyi23(req.init_data)
-    item = WITHDRAWALS.get(req_id)
-    if not item:
-        raise HTTPException(404, "Заявка не найдена")
-    if item["status"] != "pending":
-        raise HTTPException(409, "Заявка уже обработана")
+    with STATE_LOCK:
+        item = WITHDRAWALS.get(req_id)
+        if not item:
+            raise HTTPException(404, "Заявка не найдена")
+        if item["status"] != "pending":
+            raise HTTPException(409, "Заявка уже обработана")
 
-    u = USERS.setdefault(item["user_id"], {"balance": 0, "hold": 0, "username": item.get("username", "")})
-    if req.action == "approve":
-        u["hold"] = max(0, u["hold"] - item["amount"])
-        item["status"] = "approved"
-        msg = f"Заявка #{req_id} на {item['amount']} ★ одобрена."
-    elif req.action == "reject":
-        u["hold"] = max(0, u["hold"] - item["amount"])
-        u["balance"] += item["amount"]
-        item["status"] = "rejected"
-        msg = f"Заявка #{req_id} на {item['amount']} ★ отклонена, звёзды возвращены."
-    else:
-        raise HTTPException(400, "Неизвестное действие")
+        u = USERS.setdefault(item["user_id"], {"balance": 0, "hold": 0, "username": item.get("username", "")})
+        if req.action == "approve":
+            u["hold"] = max(0, u["hold"] - item["amount"])
+            item["status"] = "approved"
+            msg = f"Заявка #{req_id} на {item['amount']} ★ одобрена."
+        elif req.action == "reject":
+            u["hold"] = max(0, u["hold"] - item["amount"])
+            u["balance"] += item["amount"]
+            item["status"] = "rejected"
+            msg = f"Заявка #{req_id} на {item['amount']} ★ отклонена, звёзды возвращены."
+        else:
+            raise HTTPException(400, "Неизвестное действие")
 
-    send_telegram("sendMessage", {"chat_id": item["user_id"], "text": msg})
-    return {"ok": True, "status": item["status"], "message": msg}
+        user_id = item["user_id"]
+        status = item["status"]
+
+    send_telegram("sendMessage", {"chat_id": user_id, "text": msg})
+    return {"ok": True, "status": status, "message": msg}
