@@ -6,7 +6,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from urllib.parse import parse_qsl
 
 import httpx
@@ -14,22 +14,14 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-app = FastAPI()
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 ADMIN_CHAT_ID = os.environ["ADMIN_CHAT_ID"].strip()
 ADMIN_USER_ID = os.environ.get("ADMIN_USER_ID", "").strip()
 ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "tretyi23").strip().lstrip("@").lower()
 WEBAPP_URL = os.environ.get("WEBAPP_URL", "").strip()
+WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip()
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
+AUTO_SET_WEBHOOK = os.environ.get("AUTO_SET_WEBHOOK", "1").strip().lower() in {"1", "true", "yes"}
 
 ALLOWED_WITHDRAW_TIERS = {15, 25, 50, 100}
 NFT_MIN_BALANCE = 500
@@ -114,9 +106,6 @@ def init_db() -> None:
         """)
 
 
-init_db()
-
-
 def normalize_username(value: str | None) -> str:
     return (value or "").strip().lstrip("@").lower()
 
@@ -170,6 +159,34 @@ def send_telegram(method: str, payload: dict) -> dict | None:
     except Exception as exc:
         print("Telegram API error:", exc)
         return None
+
+
+def register_webhook_on_startup() -> None:
+    if not AUTO_SET_WEBHOOK or not WEBHOOK_URL:
+        return
+    payload = {"url": WEBHOOK_URL}
+    if WEBHOOK_SECRET:
+        payload["secret_token"] = WEBHOOK_SECRET
+    res = send_telegram("setWebhook", payload)
+    print("setWebhook result:", res)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    init_db()
+    register_webhook_on_startup()
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 def is_channel_member(chat_id: str, user_id: int) -> bool:
