@@ -1,540 +1,302 @@
+import hashlib
+import hmac
 import json
-import logging
 import os
-from contextlib import asynccontextmanager
-from typing import Any
-from urllib.parse import parse_qs
-
+import time
+import uuid
+from urllib.parse import parse_qsl
 import httpx
-import psycopg
-from fastapi import FastAPI, Query, Request
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from psycopg.rows import dict_row
 from pydantic import BaseModel
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("krono_bot")
-
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-BOT_USERNAME = os.getenv("BOT_USERNAME", "KronoStarsBot").strip().lstrip("@")
-WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip()
-WEBAPP_URL = os.getenv("WEBAPP_URL", "https://sigmakriper2013-ctrl.github.io/krono-stars/").strip()
-DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-
-CHANNEL_URL = "https://t.me/krono_stars_channel"
-SUPPORT_URL = "https://t.me/Krono_Stars_support"
-TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
-
-GIFT_TIERS: dict[int, dict[str, str]] = {
-    15: {"code": "gift_15", "title": "Подарок 15 ★ (сердечко / мини)"},
-    25: {"code": "gift_25", "title": "Подарок 25 ★"},
-    50: {"code": "gift_50", "title": "Подарок 50 ★"},
-    100: {"code": "gift_100", "title": "Подарок 100 ★"},
-}
-
-RULES_TEXT = (
-    "<b>Правила Krono Stars</b>\n\n"
-    "1. Переход в канал <code>@krono_stars_channel</code> — информационный, звёзды за него не начисляются.\n"
-    "2. Награды за задания и рефералов проходят проверку и холд (антифрод).\n"
-    "3. За накрутку, мультиаккаунты и обход проверок начисляются страйки (лимит — 3/3).\n"
-    "4. Доступные пакеты вывода подарками: 15, 25, 50 и 100 ★ (при отсутствии нарушений).\n"
-    "5. По спорным ситуациям: @Krono_Stars_support"
-)
-
-DEFAULT_TASKS: list[dict[str, Any]] = [
-    {
-        "id": 1,
-        "icon": "★",
-        "title": "Канал Krono Stars",
-        "meta": "Без награды • новости и анонсы",
-        "reward": 0,
-        "time": "Информационно",
-        "progress": 0,
-        "status": "todo",
-        "url": CHANNEL_URL,
-    }
-]
-
-
-def _db_dsn() -> str:
-    if not DATABASE_URL:
-        raise RuntimeError("DATABASE_URL is not configured")
-    return DATABASE_URL.replace("postgres://", "postgresql://", 1)
-
-
-def db_connect() -> psycopg.Connection[Any]:
-    return psycopg.connect(_db_dsn(), autocommit=False, row_factory=dict_row)
-
-
-def init_db() -> None:
-    if not DATABASE_URL:
-        logger.warning("DATABASE_URL is missing; DB tables were not initialized")
-        return
-    with db_connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS users (
-                    user_id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL DEFAULT 'User',
-                    balance INTEGER NOT NULL DEFAULT 0,
-                    hold INTEGER NOT NULL DEFAULT 0,
-                    strikes INTEGER NOT NULL DEFAULT 0,
-                    total_earned INTEGER NOT NULL DEFAULT 0,
-                    tasks_done INTEGER NOT NULL DEFAULT 0,
-                    stars_week INTEGER NOT NULL DEFAULT 0,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                );
-
-                CREATE TABLE IF NOT EXISTS referrals (
-                    owner_id TEXT NOT NULL,
-                    ref_user_id TEXT NOT NULL,
-                    name TEXT NOT NULL DEFAULT 'User',
-                    bonus INTEGER NOT NULL DEFAULT 0,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    PRIMARY KEY (owner_id, ref_user_id)
-                );
-
-                CREATE TABLE IF NOT EXISTS withdrawals (
-                    id BIGSERIAL PRIMARY KEY,
-                    user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
-                    kind TEXT NOT NULL DEFAULT 'gift',
-                    gift_code TEXT NOT NULL,
-                    amount INTEGER NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'hold',
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                );
-                """
-            )
-        conn.commit()
-    logger.info("Neon PostgreSQL tables verified")
-
-
-@asynccontextmanager
-async def lifespan(_app: FastAPI):
-    try:
-        init_db()
-    except Exception as exc:
-        logger.error("init_db failed: %s", exc)
-
-    if BOT_TOKEN and WEBHOOK_URL:
-        try:
-            async with httpx.AsyncClient(timeout=15) as client:
-                resp = await client.post(
-                    f"{TELEGRAM_API}/setWebhook",
-                    json={"url": WEBHOOK_URL},
-                )
-                logger.info("setWebhook response: %s %s", resp.status_code, resp.text)
-        except Exception as exc:
-            logger.error("setWebhook failed: %s", exc)
-    else:
-        logger.warning("BOT_TOKEN or WEBHOOK_URL is missing; webhook not set automatically")
-    yield
-
-
-app = FastAPI(lifespan=lifespan)
+app = FastAPI()
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "https://sigmakriper2013-ctrl.github.io",
-        "https://web.telegram.org",
-        "*",
-    ],
-    allow_credentials=False,
+    allow_origins=["*"],
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+ADMIN_CHAT_ID = os.environ["ADMIN_CHAT_ID"]
+ADMIN_USERNAME = "tretyi23"
+MAX_INIT_DATA_AGE_SEC = 86400
 
-class TaskCheckPayload(BaseModel):
+USERS = {}
+WITHDRAWALS = {}
+IDEMPOTENCY = {}
+USER_TASKS = {}  # (user_id, task_id) -> {"status": ..., "time": ...}
+
+# Сюда добавляются задания по каналам:
+# kind: "subscribe" | "subscribe_react"
+TASKS = [
+    {
+        "id": 1,
+        "title": "Подписка на Krono Stars",
+        "icon": "★",
+        "kind": "subscribe",
+        "chat_id": "@krono_stars_channel",
+        "url": "https://t.me/krono_stars_channel",
+        "reward": 0,
+        "meta": "Канал проекта",
+        "time": "без награды",
+    },
+]
+
+
+def normalize_username(value: str | None) -> str:
+    return (value or "").strip().lstrip("@").lower()
+
+
+def verify_init_data(init_data: str) -> dict:
+    if not init_data:
+        raise HTTPException(401, "Missing init_data")
+    pairs = dict(parse_qsl(init_data, keep_blank_values=True))
+    received_hash = pairs.pop("hash", None)
+    if not received_hash:
+        raise HTTPException(401, "Missing hash")
+
+    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
+    secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+    computed_hash = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(computed_hash, received_hash):
+        raise HTTPException(403, "Invalid init_data signature")
+
+    auth_date = int(pairs.get("auth_date", "0") or "0")
+    if time.time() - auth_date > MAX_INIT_DATA_AGE_SEC:
+        raise HTTPException(401, "Expired init_data")
+
+    user_raw = pairs.get("user")
+    if not user_raw:
+        raise HTTPException(401, "Missing user in init_data")
+    return json.loads(user_raw)
+
+
+def require_tretyi23(init_data: str) -> dict:
+    user = verify_init_data(init_data)
+    if normalize_username(user.get("username")) != ADMIN_USERNAME:
+        raise HTTPException(403, "Доступ только для @Tretyi23")
+    return user
+
+
+def send_telegram(method: str, payload: dict) -> dict | None:
+    try:
+        r = httpx.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", json=payload, timeout=10)
+        r.raise_for_status()
+        return r.json()
+    except Exception as exc:
+        print("Telegram API error:", exc)
+        return None
+
+
+def is_channel_member(chat_id: str, user_id: int) -> bool:
+    data = send_telegram("getChatMember", {"chat_id": chat_id, "user_id": user_id})
+    if not data or not data.get("ok"):
+        return False
+    status = (data.get("result") or {}).get("status")
+    return status in {"member", "administrator", "creator"}
+
+
+def build_user_tasks(uid: str) -> list[dict]:
+    result = []
+    for t in TASKS:
+        progress = USER_TASKS.get((uid, t["id"]), {})
+        result.append({
+            **t,
+            "status": progress.get("status", "todo"),
+            "time": progress.get("time", t["time"]),
+        })
+    return result
+
+
+class WithdrawReq(BaseModel):
+    amount: int
+    init_data: str
+    idempotency_key: str | None = None
+
+
+class SetBalanceReq(BaseModel):
+    target: str
+    balance: int
+    init_data: str
+
+
+class DecideReq(BaseModel):
+    action: str
+    init_data: str
+
+
+class TaskCheckReq(BaseModel):
     task_id: int
     init_data: str = ""
-    user_id: str | int | None = None
-
-
-class WithdrawPayload(BaseModel):
-    amount: int
-    kind: str = "gift"
-    init_data: str = ""
-    user_id: str | int | None = None
-
-
-def _extract_user_id(init_data: str = "", explicit_user_id: str | int | None = None) -> str:
-    if explicit_user_id is not None and str(explicit_user_id).strip():
-        return str(explicit_user_id).strip()
-    if init_data:
-        try:
-            parsed = parse_qs(init_data)
-            raw_user = (parsed.get("user") or [None])[0]
-            if raw_user:
-                user_obj = json.loads(raw_user)
-                if user_obj.get("id") is not None:
-                    return str(user_obj["id"])
-        except Exception:
-            pass
-    return "guest"
-
-
-def _build_ref_link(uid: str) -> str:
-    if uid and uid != "guest":
-        return f"https://t.me/{BOT_USERNAME}?start=ref_{uid}"
-    return f"https://t.me/{BOT_USERNAME}"
-
-
-def _ensure_user_db(conn: psycopg.Connection[Any], uid: str, name: str | None = None) -> dict[str, Any]:
-    default_name = name or (f"User {uid}" if uid != "guest" else "User")
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            INSERT INTO users (user_id, name)
-            VALUES (%s, %s)
-            ON CONFLICT (user_id) DO UPDATE
-                SET name = CASE
-                    WHEN %s::text IS NOT NULL THEN EXCLUDED.name
-                    ELSE users.name
-                END
-            RETURNING user_id, name, balance, hold, strikes, total_earned, tasks_done, stars_week
-            """,
-            (uid, default_name, name),
-        )
-        row = cur.fetchone()
-    if row:
-        return dict(row)
-    return {
-        "user_id": uid,
-        "name": default_name,
-        "balance": 0,
-        "hold": 0,
-        "strikes": 0,
-        "total_earned": 0,
-        "tasks_done": 0,
-        "stars_week": 0,
-    }
-
-
-def _fetch_referrals(conn: psycopg.Connection[Any], uid: str) -> list[dict[str, Any]]:
-    if uid == "guest":
-        return []
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT ref_user_id AS id, name, bonus
-            FROM referrals
-            WHERE owner_id = %s
-            ORDER BY created_at DESC
-            """,
-            (uid,),
-        )
-        return [dict(r) for r in cur.fetchall()]
-
-
-def _fetch_history(conn: psycopg.Connection[Any], uid: str, limit: int = 20) -> list[dict[str, Any]]:
-    if uid == "guest":
-        return []
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT id, kind, gift_code, amount, status, created_at
-            FROM withdrawals
-            WHERE user_id = %s
-            ORDER BY created_at DESC
-            LIMIT %s
-            """,
-            (uid, limit),
-        )
-        rows = []
-        for r in cur.fetchall():
-            item = dict(r)
-            if item.get("created_at") is not None:
-                item["created_at"] = item["created_at"].isoformat()
-            rows.append(item)
-        return rows
-
-
-def _fetch_leaders(conn: psycopg.Connection[Any]) -> dict[str, list[dict[str, Any]]]:
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT name, total_earned AS stars
-            FROM users
-            WHERE user_id <> 'guest' AND total_earned > 0
-            ORDER BY total_earned DESC, created_at ASC
-            LIMIT 50
-            """
-        )
-        all_rows = [
-            {"rank": idx + 1, "name": r["name"], "sub": "Участник", "stars": int(r["stars"])}
-            for idx, r in enumerate(cur.fetchall())
-        ]
-
-        cur.execute(
-            """
-            SELECT name, stars_week AS stars
-            FROM users
-            WHERE user_id <> 'guest' AND stars_week > 0
-            ORDER BY stars_week DESC, created_at ASC
-            LIMIT 50
-            """
-        )
-        week_rows = [
-            {"rank": idx + 1, "name": r["name"], "sub": "Неделя", "stars": int(r["stars"])}
-            for idx, r in enumerate(cur.fetchall())
-        ]
-    return {"all": all_rows, "week": week_rows}
-
-
-async def send_telegram(method: str, payload: dict[str, Any]) -> None:
-    if not BOT_TOKEN:
-        logger.error("BOT_TOKEN is empty")
-        return
-    async with httpx.AsyncClient(timeout=10) as client:
-        resp = await client.post(f"{TELEGRAM_API}/{method}", json=payload)
-        if resp.status_code >= 400:
-            logger.error("Telegram API error %s: %s", resp.status_code, resp.text)
-
-
-async def handle_start(chat_id: int, user_id: int, username: str | None, start_param: str | None) -> None:
-    uid = str(user_id)
-    with db_connect() as conn:
-        _ensure_user_db(conn, uid, username)
-
-        if start_param and start_param.startswith("ref_"):
-            ref_owner_id = start_param.removeprefix("ref").lstrip("_").strip()
-            if ref_owner_id and ref_owner_id != uid:
-                _ensure_user_db(conn, ref_owner_id)
-                with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        INSERT INTO referrals (owner_id, ref_user_id, name, bonus)
-                        VALUES (%s, %s, %s, 0)
-                        ON CONFLICT (owner_id, ref_user_id) DO NOTHING
-                        """,
-                        (ref_owner_id, uid, username or f"User {uid}"),
-                    )
-        conn.commit()
-
-    text = (
-        "<b>Krono Stars</b>\n\n"
-        "Зарабатывай ★ за задания и приглашения.\n"
-        "Канал: @krono_stars_channel\n"
-        "Поддержка: @Krono_Stars_support\n\n"
-        f"{RULES_TEXT}"
-    )
-
-    keyboard = {
-        "inline_keyboard": [
-            [{"text": "Открыть Krono Stars", "web_app": {"url": WEBAPP_URL}}],
-            [
-                {"text": "Канал", "url": CHANNEL_URL},
-                {"text": "Поддержка", "url": SUPPORT_URL},
-            ],
-            [{"text": "Правила", "callback_data": "show_rules"}],
-        ]
-    }
-
-    await send_telegram(
-        "sendMessage",
-        {
-            "chat_id": chat_id,
-            "text": text,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True,
-            "reply_markup": keyboard,
-        },
-    )
-
-
-@app.get("/")
-async def root() -> dict[str, Any]:
-    return {"ok": True, "service": "krono-stars-api", "bot": BOT_USERNAME}
+    user_id: str | None = None
 
 
 @app.get("/bootstrap")
-async def bootstrap(user_id: str | None = Query(default=None), init_data: str = Query(default="")) -> dict[str, Any]:
-    uid = _extract_user_id(init_data=init_data, explicit_user_id=user_id)
-    with db_connect() as conn:
-        user = _ensure_user_db(conn, uid)
-        refs = _fetch_referrals(conn, uid)
-        history = _fetch_history(conn, uid)
-        leaders_data = _fetch_leaders(conn)
-        conn.commit()
-
-    gift_tiers = [
-        {"amount": amt, "code": info["code"], "title": info["title"]}
-        for amt, info in sorted(GIFT_TIERS.items())
-    ]
-
+def bootstrap(init_data: str = "", user_id: str = "", username: str = ""):
+    tg_user = verify_init_data(init_data)
+    uid = str(tg_user["id"])
+    uname = normalize_username(tg_user.get("username"))
+    u = USERS.setdefault(uid, {"balance": 0, "hold": 0, "username": uname})
+    if uname:
+        u["username"] = uname
+    user_items = [w for w in WITHDRAWALS.values() if w["user_id"] == uid]
     return {
-        "balance": int(user.get("balance", 0)),
-        "hold": int(user.get("hold", 0)),
-        "goal": 3000,
-        "gift_tiers": gift_tiers,
-        "user": {
-            "id": uid,
-            "name": user.get("name", "User"),
-            "strikes": int(user.get("strikes", 0)),
-            "total_earned": int(user.get("total_earned", 0)),
-            "tasks_done": int(user.get("tasks_done", 0)),
-            "ref_link": _build_ref_link(uid),
-        },
-        "tasks": DEFAULT_TASKS,
-        "referrals": refs,
-        "referrals_count": len(refs),
-        "history": history,
-        "leaders": leaders_data,
+        "balance": u["balance"],
+        "hold": u["hold"],
+        "is_admin": uname == ADMIN_USERNAME,
+        "tasks": build_user_tasks(uid),
+        "withdrawals": list(reversed(user_items)),
+        "leaders": {"all": [], "week": []},
     }
 
 
 @app.get("/leaders")
-async def leaders(period: str = "all") -> dict[str, Any]:
-    with db_connect() as conn:
-        leaders_data = _fetch_leaders(conn)
-        conn.commit()
-    rows = leaders_data.get(period, [])
-    return {"period": period, "rows": rows}
+def leaders(period: str = "all"):
+    rows = []
+    for uid, u in USERS.items():
+        stars = int(u.get("balance", 0)) + int(u.get("hold", 0))
+        if stars > 0:
+            rows.append({"name": u.get("username") or uid, "stars": stars})
+    rows.sort(key=lambda x: x["stars"], reverse=True)
+    for i, r in enumerate(rows[:20], start=1):
+        r["rank"] = i
+    return {"rows": rows[:20]}
 
 
 @app.post("/tasks/check")
-async def check_task(payload: TaskCheckPayload) -> dict[str, Any]:
-    uid = _extract_user_id(init_data=payload.init_data, explicit_user_id=payload.user_id)
-    with db_connect() as conn:
-        _ensure_user_db(conn, uid)
-        conn.commit()
+def check_task(req: TaskCheckReq):
+    tg_user = verify_init_data(req.init_data)
+    uid = str(tg_user["id"])
+    task = next((t for t in TASKS if t["id"] == req.task_id), None)
+    if not task:
+        raise HTTPException(404, "Задание не найдено")
 
-    if payload.task_id == 1:
+    key = (uid, task["id"])
+    current = USER_TASKS.get(key, {"status": "todo"})
+    if current.get("status") == "done":
+        u = USERS.setdefault(uid, {"balance": 0, "hold": 0, "username": normalize_username(tg_user.get("username"))})
+        return {"status": "done", "time": "выполнено", "balance": u["balance"], "message": "Уже засчитано"}
+
+    subscribed = is_channel_member(task["chat_id"], int(tg_user["id"]))
+    if not subscribed:
+        return {"status": "todo", "time": "нет подписки", "message": "Сначала подпишись на канал"}
+
+    u = USERS.setdefault(uid, {"balance": 0, "hold": 0, "username": normalize_username(tg_user.get("username"))})
+    reward = int(task.get("reward", 0))
+
+    if task.get("kind") == "subscribe_react":
+        USER_TASKS[key] = {"status": "hold", "time": "проверка реакций"}
+        if reward > 0:
+            u["hold"] += reward
         return {
-            "status": "done",
-            "progress": 100,
-            "time": "Без награды",
-            "message": "Канал открыт • награда не начисляется",
+            "status": "hold",
+            "time": "проверка реакций",
+            "balance": u["balance"],
+            "hold": u["hold"],
+            "message": "Подписка есть, награда в холде на проверке реакций",
         }
+
+    USER_TASKS[key] = {"status": "done", "time": "готово"}
+    if reward > 0:
+        u["balance"] += reward
     return {
-        "status": "hold",
-        "progress": 50,
-        "time": "Холд 48ч • Антифрод",
-        "message": f"Задание #{payload.task_id} отправлено на проверку",
+        "status": "done",
+        "time": "готово",
+        "balance": u["balance"],
+        "hold": u["hold"],
+        "message": f"+{reward} ★" if reward > 0 else "Канал открыт",
     }
 
 
 @app.post("/withdraw")
-async def withdraw(payload: WithdrawPayload) -> dict[str, Any]:
-    uid = _extract_user_id(init_data=payload.init_data, explicit_user_id=payload.user_id)
-    amount = int(payload.amount)
+def create_withdraw(req: WithdrawReq):
+    if req.amount not in {15, 25, 50, 100}:
+        raise HTTPException(400, "Недопустимый пакет")
+    tg_user = verify_init_data(req.init_data)
+    uid = str(tg_user["id"])
+    uname = normalize_username(tg_user.get("username"))
 
-    tier = GIFT_TIERS.get(amount)
-    if not tier:
-        return {
-            "ok": False,
-            "message": "Доступные фиксированные подарки: 15, 25, 50 или 100 ★",
-        }
+    if req.idempotency_key and req.idempotency_key in IDEMPOTENCY:
+        existing_id = IDEMPOTENCY[req.idempotency_key]
+        item = WITHDRAWALS[existing_id]
+        u = USERS[uid]
+        return {"ok": True, "balance": u["balance"], "hold": u["hold"], "request": item}
 
-    with db_connect() as conn:
-        user = _ensure_user_db(conn, uid)
-        balance = int(user.get("balance", 0))
-        hold = int(user.get("hold", 0))
-        strikes = int(user.get("strikes", 0))
+    u = USERS.setdefault(uid, {"balance": 0, "hold": 0, "username": uname})
+    if u["balance"] < req.amount:
+        raise HTTPException(400, "Недостаточно звёзд")
 
-        if strikes >= 3:
-            conn.rollback()
-            return {
-                "ok": False,
-                "balance": balance,
-                "hold": hold,
-                "message": "Вывод недоступен: достигнут лимит страйков (3/3)",
-            }
+    u["balance"] -= req.amount
+    u["hold"] += req.amount
 
-        if amount > balance:
-            conn.rollback()
-            return {
-                "ok": False,
-                "balance": balance,
-                "hold": hold,
-                "message": "Недостаточно доступных ★ на балансе",
-            }
+    req_id = uuid.uuid4().hex[:8]
+    item = {"id": req_id, "user_id": uid, "username": uname, "amount": req.amount, "status": "pending"}
+    WITHDRAWALS[req_id] = item
+    if req.idempotency_key:
+        IDEMPOTENCY[req.idempotency_key] = req_id
 
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                UPDATE users
-                SET balance = balance - %s, hold = hold + %s
-                WHERE user_id = %s AND balance >= %s
-                RETURNING balance, hold
-                """,
-                (amount, amount, uid, amount),
-            )
-            updated = cur.fetchone()
-            if not updated:
-                conn.rollback()
-                return {
-                    "ok": False,
-                    "balance": balance,
-                    "hold": hold,
-                    "message": "Недостаточно доступных ★ на балансе",
-                }
-
-            cur.execute(
-                """
-                INSERT INTO withdrawals (user_id, kind, gift_code, amount, status)
-                VALUES (%s, %s, %s, %s, 'hold')
-                RETURNING id, status
-                """,
-                (uid, payload.kind or "gift", tier["code"], amount),
-            )
-            req_row = cur.fetchone()
-        conn.commit()
-
-    return {
-        "ok": True,
-        "request_id": req_row["id"] if req_row else None,
-        "gift_code": tier["code"],
-        "status": "hold",
-        "balance": int(updated["balance"]),
-        "hold": int(updated["hold"]),
-        "message": f"Заявка на {tier['title']} создана (в холде)",
-    }
+    send_telegram("sendMessage", {
+        "chat_id": ADMIN_CHAT_ID,
+        "text": f"Заявка на вывод #{req_id}\nПользователь: @{uname or uid}\nСумма: {req.amount} ★",
+        "reply_markup": {
+            "inline_keyboard": [[
+                {"text": "Одобрить", "callback_data": f"wd:approve:{req_id}"},
+                {"text": "Отклонить", "callback_data": f"wd:reject:{req_id}"},
+            ]]
+        },
+    })
+    return {"ok": True, "balance": u["balance"], "hold": u["hold"], "request": item}
 
 
-@app.post("/webhook")
-async def telegram_webhook(request: Request) -> dict[str, bool]:
-    update = await request.json()
-    logger.info("Incoming update keys: %s", list(update.keys()))
+@app.post("/admin/set-balance")
+def admin_set_balance(req: SetBalanceReq):
+    require_tretyi23(req.init_data)
+    if req.balance < 0:
+        raise HTTPException(400, "Баланс не может быть отрицательным")
 
-    message = update.get("message")
-    if message and isinstance(message.get("text"), str):
-        text = message["text"].strip()
-        chat_id = message["chat"]["id"]
-        from_user = message.get("from") or {}
-        user_id = int(from_user.get("id", chat_id))
-        username = from_user.get("first_name") or from_user.get("username")
+    target_key = normalize_username(req.target)
+    found_uid = req.target.strip()
+    for uid, u in USERS.items():
+        if uid == target_key or normalize_username(u.get("username")) == target_key:
+            found_uid = uid
+            break
 
-        if text.startswith("/start"):
-            parts = text.split(maxsplit=1)
-            payload = parts[1].strip() if len(parts) > 1 else None
-            await handle_start(chat_id, user_id, username, payload)
-        elif text.startswith("/rules"):
-            await send_telegram(
-                "sendMessage",
-                {
-                    "chat_id": chat_id,
-                    "text": RULES_TEXT,
-                    "parse_mode": "HTML",
-                    "disable_web_page_preview": True,
-                },
-            )
+    u = USERS.setdefault(found_uid, {"balance": 0, "hold": 0, "username": target_key})
+    u["balance"] = int(req.balance)
+    return {"ok": True, "user_id": found_uid, "balance": u["balance"], "message": f"Баланс установлен: {u['balance']} ★"}
 
-    callback = update.get("callback_query")
-    if callback and callback.get("data") == "show_rules":
-        chat_id = callback["message"]["chat"]["id"]
-        await send_telegram("answerCallbackQuery", {"callback_query_id": callback["id"]})
-        await send_telegram(
-            "sendMessage",
-            {
-                "chat_id": chat_id,
-                "text": RULES_TEXT,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": True,
-            },
-        )
 
-    return {"ok": True}
+@app.get("/admin/withdrawals")
+def list_admin_withdrawals(init_data: str = ""):
+    require_tretyi23(init_data)
+    return {"items": list(WITHDRAWALS.values())}
+
+
+@app.post("/admin/withdrawals/{req_id}/decide")
+def decide_withdraw(req_id: str, req: DecideReq):
+    require_tretyi23(req.init_data)
+    item = WITHDRAWALS.get(req_id)
+    if not item:
+        raise HTTPException(404, "Заявка не найдена")
+    if item["status"] != "pending":
+        raise HTTPException(409, "Заявка уже обработана")
+
+    u = USERS[item["user_id"]]
+    if req.action == "approve":
+        u["hold"] = max(0, u["hold"] - item["amount"])
+        item["status"] = "approved"
+        msg = f"Заявка #{req_id} на {item['amount']} ★ одобрена."
+    elif req.action == "reject":
+        u["hold"] = max(0, u["hold"] - item["amount"])
+        u["balance"] += item["amount"]
+        item["status"] = "rejected"
+        msg = f"Заявка #{req_id} на {item['amount']} ★ отклонена, звёзды возвращены."
+    else:
+        raise HTTPException(400, "Неизвестное действие")
+
+    send_telegram("sendMessage", {"chat_id": item["user_id"], "text": msg})
+    return {"ok": True, "status": item["status"], "message": msg}
