@@ -6,10 +6,11 @@ import sqlite3
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from urllib.parse import parse_qsl
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -27,6 +28,9 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 ADMIN_CHAT_ID = os.environ["ADMIN_CHAT_ID"].strip()
 ADMIN_USER_ID = os.environ.get("ADMIN_USER_ID", "").strip()
 ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "tretyi23").strip().lstrip("@").lower()
+WEBAPP_URL = os.environ.get("WEBAPP_URL", "").strip()
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
+
 ALLOWED_WITHDRAW_TIERS = {15, 25, 50, 100}
 NFT_MIN_BALANCE = 500
 MAX_INIT_DATA_AGE_SEC = 86400
@@ -52,10 +56,18 @@ TASKS = [
 ]
 
 
-def get_db() -> sqlite3.Connection:
+@contextmanager
+def get_db():
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_db() -> None:
@@ -64,12 +76,17 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS users (
                 user_id TEXT PRIMARY KEY,
                 username TEXT NOT NULL DEFAULT '',
+                referrer_id TEXT NOT NULL DEFAULT '',
                 balance INTEGER NOT NULL DEFAULT 0,
                 hold INTEGER NOT NULL DEFAULT 0,
                 pending_rewards_json TEXT NOT NULL DEFAULT '[]',
                 last_task_at REAL NOT NULL DEFAULT 0
             )
         """)
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+        if "referrer_id" not in cols:
+            conn.execute("ALTER TABLE users ADD COLUMN referrer_id TEXT NOT NULL DEFAULT ''")
+
         conn.execute("""
             CREATE TABLE IF NOT EXISTS withdrawals (
                 id TEXT PRIMARY KEY,
@@ -167,7 +184,7 @@ def load_user_locked(conn: sqlite3.Connection, uid: str, uname: str = "") -> dic
     row = conn.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone()
     if row is None:
         conn.execute(
-            "INSERT INTO users (user_id, username, balance, hold, pending_rewards_json, last_task_at) VALUES (?, ?, 0, 0, '[]', 0)",
+            "INSERT INTO users (user_id, username, referrer_id, balance, hold, pending_rewards_json, last_task_at) VALUES (?, ?, '', 0, 0, '[]', 0)",
             (uid, uname),
         )
         row = conn.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone()
@@ -180,6 +197,7 @@ def load_user_locked(conn: sqlite3.Connection, uid: str, uname: str = "") -> dic
     return {
         "user_id": uid,
         "username": username,
+        "referrer_id": row["referrer_id"] or "",
         "balance": int(row["balance"]),
         "hold": int(row["hold"]),
         "pending_rewards": pending,
@@ -191,11 +209,12 @@ def save_user_locked(conn: sqlite3.Connection, u: dict) -> None:
     conn.execute(
         """
         UPDATE users
-        SET username = ?, balance = ?, hold = ?, pending_rewards_json = ?, last_task_at = ?
+        SET username = ?, referrer_id = ?, balance = ?, hold = ?, pending_rewards_json = ?, last_task_at = ?
         WHERE user_id = ?
         """,
         (
             u.get("username", ""),
+            u.get("referrer_id", ""),
             int(u.get("balance", 0)),
             int(u.get("hold", 0)),
             json.dumps(u.get("pending_rewards") or []),
@@ -254,6 +273,136 @@ def build_user_tasks(conn: sqlite3.Connection, uid: str) -> list[dict]:
     return result
 
 
+def decide_withdrawal_locked(conn: sqlite3.Connection, req_id: str, action: str) -> tuple[str, str, str]:
+    row = conn.execute("SELECT * FROM withdrawals WHERE id = ?", (req_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Заявка не найдена")
+    if row["status"] != "pending":
+        raise HTTPException(409, "Заявка уже обработана")
+
+    u = load_user_locked(conn, row["user_id"], row["username"] or "")
+    amount = int(row["amount"])
+    if action == "approve":
+        u["hold"] = max(0, u["hold"] - amount)
+        status = "approved"
+        msg = f"Заявка #{req_id} на {amount} ★ одобрена."
+    elif action == "reject":
+        u["hold"] = max(0, u["hold"] - amount)
+        u["balance"] += amount
+        status = "rejected"
+        msg = f"Заявка #{req_id} на {amount} ★ отклонена, звёзды возвращены."
+    else:
+        raise HTTPException(400, "Неизвестное действие")
+
+    save_user_locked(conn, u)
+    conn.execute("UPDATE withdrawals SET status = ? WHERE id = ?", (status, req_id))
+    return status, msg, row["user_id"]
+
+
+@app.post("/webhook")
+async def telegram_webhook(request: Request):
+    if WEBHOOK_SECRET:
+        header_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if not hmac.compare_digest(header_secret, WEBHOOK_SECRET):
+            raise HTTPException(403, "Invalid webhook secret")
+
+    try:
+        update = await request.json()
+    except Exception:
+        raise HTTPException(400, "Invalid JSON")
+
+    if not isinstance(update, dict):
+        raise HTTPException(400, "Invalid update payload")
+
+    callback = update.get("callback_query")
+    if callback:
+        cb_id = str(callback.get("id") or "")
+        from_user = callback.get("from") or {}
+        data = str(callback.get("data") or "")
+        msg_obj = callback.get("message") or {}
+        chat_id = (msg_obj.get("chat") or {}).get("id")
+        message_id = msg_obj.get("message_id")
+        orig_text = msg_obj.get("text") or ""
+
+        if data.startswith("wd:"):
+            parts = data.split(":")
+            if len(parts) == 3:
+                _, action, req_id = parts
+                if not is_admin_user(from_user):
+                    send_telegram("answerCallbackQuery", {
+                        "callback_query_id": cb_id,
+                        "text": "Нет прав администратора",
+                        "show_alert": True,
+                    })
+                    return {"ok": True}
+                try:
+                    with STATE_LOCK, get_db() as conn:
+                        status, user_msg, target_uid = decide_withdrawal_locked(conn, req_id, action)
+                    send_telegram("sendMessage", {"chat_id": target_uid, "text": user_msg})
+                    if chat_id is not None and message_id is not None:
+                        label = "ОДОБРЕНО" if status == "approved" else "ОТКЛОНЕНО"
+                        send_telegram("editMessageText", {
+                            "chat_id": chat_id,
+                            "message_id": message_id,
+                            "text": f"{orig_text}\n\nСтатус: {label}",
+                        })
+                    send_telegram("answerCallbackQuery", {
+                        "callback_query_id": cb_id,
+                        "text": user_msg,
+                    })
+                except HTTPException as exc:
+                    send_telegram("answerCallbackQuery", {
+                        "callback_query_id": cb_id,
+                        "text": str(exc.detail),
+                        "show_alert": True,
+                    })
+                return {"ok": True}
+
+        send_telegram("answerCallbackQuery", {"callback_query_id": cb_id})
+        return {"ok": True}
+
+    message = update.get("message") or update.get("edited_message")
+    if not message:
+        return {"ok": True}
+
+    text = (message.get("text") or "").strip()
+    chat_id = (message.get("chat") or {}).get("id")
+    from_user = message.get("from") or {}
+    uid = str(from_user.get("id") or "")
+    uname = normalize_username(from_user.get("username"))
+
+    if not uid or chat_id is None:
+        return {"ok": True}
+
+    if text.startswith("/start"):
+        parts = text.split(maxsplit=1)
+        payload_arg = parts[1].strip() if len(parts) > 1 else ""
+        ref_uid = ""
+        if payload_arg.startswith("ref_"):
+            candidate = payload_arg[4:].strip()
+            if candidate.isdigit() and candidate != uid:
+                ref_uid = candidate
+
+        with STATE_LOCK, get_db() as conn:
+            u = load_user_locked(conn, uid, uname)
+            if ref_uid and not u.get("referrer_id"):
+                u["referrer_id"] = ref_uid
+                save_user_locked(conn, u)
+
+        reply_text = (
+            "Добро пожаловать в Krono Stars.\n"
+            "Выполняй задания, приглашай друзей и следи за балансом в мини-приложении."
+        )
+        payload = {"chat_id": chat_id, "text": reply_text}
+        if WEBAPP_URL:
+            payload["reply_markup"] = {
+                "inline_keyboard": [[
+                    {"text": "Открыть Krono Stars", "web_app": {"url": WEBAPP_URL}}
+                ]]
+            }
+        send_telegram("sendMessage", payload)
+
+    return {"ok": True}
 class WithdrawReq(BaseModel):
     amount: int
     init_data: str
@@ -558,29 +707,7 @@ def list_admin_withdrawals(init_data: str = ""):
 def decide_withdraw(req_id: str, req: DecideReq):
     require_tretyi23(req.init_data)
     with STATE_LOCK, get_db() as conn:
-        row = conn.execute("SELECT * FROM withdrawals WHERE id = ?", (req_id,)).fetchone()
-        if not row:
-            raise HTTPException(404, "Заявка не найдена")
-        if row["status"] != "pending":
-            raise HTTPException(409, "Заявка уже обработана")
-
-        u = load_user_locked(conn, row["user_id"], row["username"] or "")
-        amount = int(row["amount"])
-        if req.action == "approve":
-            u["hold"] = max(0, u["hold"] - amount)
-            status = "approved"
-            msg = f"Заявка #{req_id} на {amount} ★ одобрена."
-        elif req.action == "reject":
-            u["hold"] = max(0, u["hold"] - amount)
-            u["balance"] += amount
-            status = "rejected"
-            msg = f"Заявка #{req_id} на {amount} ★ отклонена, звёзды возвращены."
-        else:
-            raise HTTPException(400, "Неизвестное действие")
-
-        save_user_locked(conn, u)
-        conn.execute("UPDATE withdrawals SET status = ? WHERE id = ?", (status, req_id))
-        user_id = row["user_id"]
+        status, msg, user_id = decide_withdrawal_locked(conn, req_id, req.action)
 
     send_telegram("sendMessage", {"chat_id": user_id, "text": msg})
     return {"ok": True, "status": status, "message": msg}
