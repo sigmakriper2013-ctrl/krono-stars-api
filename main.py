@@ -64,6 +64,13 @@ def init_db() -> None:
 def normalize_username(value: str | None) -> str:
     return (value or "").strip().lstrip("@").lower()
 
+def format_leader_name(username: str | None, user_id: str) -> str:
+    uname = normalize_username(username)
+    if uname:
+        return f"@{uname}"
+    tail = (user_id or "").strip()[-4:]
+    return f"user_{tail}" if tail else "игрок"
+
 def is_admin_user(tg_user: dict) -> bool:
     uid = str(tg_user.get("id") or "").strip()
     uname = normalize_username(tg_user.get("username"))
@@ -208,7 +215,7 @@ def build_leaders_payload(conn: sqlite3.Connection, now: float) -> dict:
             save_user_locked(conn, u)
         stars = int(u["balance"]) + int(u["hold"])
         if stars > 0:
-            entry = {"name": u.get("username") or u["user_id"], "stars": stars}
+            entry = {"name": format_leader_name(u.get("username"), u["user_id"]), "stars": stars}
             all_rows.append(entry)
             if u["last_task_at"] >= week_cutoff:
                 week_rows.append(entry)
