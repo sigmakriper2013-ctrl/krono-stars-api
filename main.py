@@ -339,6 +339,10 @@ class TaskCheckReq(BaseModel):
     init_data: str = ""
     user_id: str | None = None
 
+@app.get("/")
+def root_health():
+    return {"ok": True, "service": "krono-stars-api"}
+
 @app.get("/bootstrap")
 def bootstrap(init_data: str = "", user_id: str = "", username: str = ""):
     tg_user = verify_init_data(init_data)
