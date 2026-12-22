@@ -58,6 +58,7 @@ def init_db() -> None:
         conn.execute("CREATE TABLE IF NOT EXISTS withdrawals (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, username TEXT NOT NULL DEFAULT '', amount INTEGER NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL)")
         conn.execute("CREATE TABLE IF NOT EXISTS idempotency (idem_key TEXT PRIMARY KEY, request_id TEXT NOT NULL)")
         conn.execute("CREATE TABLE IF NOT EXISTS user_tasks (user_id TEXT NOT NULL, task_id INTEGER NOT NULL, status TEXT NOT NULL, time_label TEXT NOT NULL, PRIMARY KEY (user_id, task_id))")
+        conn.execute("CREATE TABLE IF NOT EXISTS user_task_meta (user_id TEXT NOT NULL, task_id INTEGER NOT NULL, started_at REAL NOT NULL DEFAULT 0, PRIMARY KEY (user_id, task_id))")
         conn.execute("CREATE TABLE IF NOT EXISTS referral_rewards (referrer_id TEXT NOT NULL, referred_id TEXT NOT NULL, bonus INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'hold', created_at REAL NOT NULL DEFAULT 0, PRIMARY KEY (referrer_id, referred_id))")
 
 def normalize_username(value: str | None) -> str:
@@ -198,6 +199,27 @@ def build_user_tasks(conn: sqlite3.Connection, uid: str) -> list[dict]:
     progress_map = {int(r["task_id"]): {"status": r["status"], "time": r["time_label"]} for r in rows}
     return [{**t, "status": progress_map.get(t["id"], {}).get("status", "todo"), "time": progress_map.get(t["id"], {}).get("time", t["time"])} for t in TASKS]
 
+def build_leaders_payload(conn: sqlite3.Connection, now: float) -> dict:
+    week_cutoff = now - 7 * 86400
+    all_rows, week_rows = [], []
+    for r in conn.execute("SELECT * FROM users").fetchall():
+        u = {"user_id": r["user_id"], "username": r["username"], "balance": int(r["balance"]), "hold": int(r["hold"]), "pending_rewards": json.loads(r["pending_rewards_json"] or "[]"), "last_task_at": float(r["last_task_at"] or 0)}
+        if release_matured_rewards(u, now) > 0:
+            save_user_locked(conn, u)
+        stars = int(u["balance"]) + int(u["hold"])
+        if stars > 0:
+            entry = {"name": u.get("username") or u["user_id"], "stars": stars}
+            all_rows.append(entry)
+            if u["last_task_at"] >= week_cutoff:
+                week_rows.append(entry)
+    all_rows.sort(key=lambda x: x["stars"], reverse=True)
+    week_rows.sort(key=lambda x: x["stars"], reverse=True)
+    for i, item in enumerate(all_rows[:20], start=1):
+        item["rank"] = i
+    for i, item in enumerate(week_rows[:20], start=1):
+        item["rank"] = i
+    return {"all": all_rows[:20], "week": week_rows[:20]}
+
 def decide_withdrawal_locked(conn: sqlite3.Connection, req_id: str, action: str) -> tuple[str, str, str]:
     row = conn.execute("SELECT * FROM withdrawals WHERE id = ?", (req_id,)).fetchone()
     if not row:
@@ -332,6 +354,7 @@ def bootstrap(init_data: str = "", user_id: str = "", username: str = ""):
         balance, hold, release_at, last_task_at = u["balance"], u["hold"], next_reward_release_at(u), u.get("last_task_at", 0)
         tasks = build_user_tasks(conn, uid)
         referrals, referrals_count, referrals_bonus = build_referrals_summary(conn, uid)
+        leaders_payload = build_leaders_payload(conn, now)
     return {
         "theme": "winter" if WINTER_THEME else "default",
         "balance": balance,
@@ -345,24 +368,16 @@ def bootstrap(init_data: str = "", user_id: str = "", username: str = ""):
         "referrals_count": referrals_count,
         "referrals_bonus": referrals_bonus,
         "withdrawals": list(reversed(user_items)),
-        "leaders": {"all": [], "week": []},
+        "leaders": leaders_payload,
     }
 
 @app.get("/leaders")
 def leaders(period: str = "all"):
-    now, rows = time.time(), []
+    now = time.time()
     with STATE_LOCK, get_db() as conn:
-        for r in conn.execute("SELECT * FROM users").fetchall():
-            u = {"user_id": r["user_id"], "username": r["username"], "balance": int(r["balance"]), "hold": int(r["hold"]), "pending_rewards": json.loads(r["pending_rewards_json"] or "[]"), "last_task_at": float(r["last_task_at"] or 0)}
-            if release_matured_rewards(u, now) > 0:
-                save_user_locked(conn, u)
-            stars = int(u["balance"]) + int(u["hold"])
-            if stars > 0:
-                rows.append({"name": u.get("username") or u["user_id"], "stars": stars})
-    rows.sort(key=lambda x: x["stars"], reverse=True)
-    for i, r in enumerate(rows[:20], start=1):
-        r["rank"] = i
-    return {"rows": rows[:20]}
+        payload = build_leaders_payload(conn, now)
+    key = "week" if period == "week" else "all"
+    return {"rows": payload[key]}
 
 @app.post("/tasks/check")
 def check_task(req: TaskCheckReq):
@@ -372,6 +387,7 @@ def check_task(req: TaskCheckReq):
     if not task:
         raise HTTPException(404, "Задание не найдено")
     now = time.time()
+    kind = task.get("kind", "subscribe")
     with STATE_LOCK, get_db() as conn:
         u = load_user_locked(conn, uid, uname)
         if release_matured_rewards(u, now) > 0:
@@ -379,8 +395,26 @@ def check_task(req: TaskCheckReq):
         existing = conn.execute("SELECT status, time_label FROM user_tasks WHERE user_id = ? AND task_id = ?", (uid, task["id"])).fetchone()
         if existing and existing["status"] == "done":
             return {"status": "done", "time": "выполнено", "balance": u["balance"], "hold": u["hold"], "hold_release_at": next_reward_release_at(u), "message": "Уже засчитано"}
-    if not is_channel_member(task["chat_id"], int(tg_user["id"])):
+        if kind == "referral_milestone":
+            req_refs = int(task.get("required_referrals", 1))
+            ref_count = int(conn.execute("SELECT COUNT(*) AS cnt FROM users WHERE referrer_id = ?", (uid,)).fetchone()["cnt"])
+            if ref_count < req_refs:
+                return {"status": "todo", "time": f"{ref_count}/{req_refs}", "balance": u["balance"], "hold": u["hold"], "hold_release_at": next_reward_release_at(u), "message": f"Нужно пригласить друзей: {ref_count}/{req_refs}"}
+        if kind == "visit_hold":
+            delay_sec = int(task.get("delay_sec", 20))
+            meta_row = conn.execute("SELECT started_at FROM user_task_meta WHERE user_id = ? AND task_id = ?", (uid, task["id"])).fetchone()
+            if not meta_row or float(meta_row["started_at"] or 0) <= 0:
+                conn.execute("INSERT INTO user_task_meta (user_id, task_id, started_at) VALUES (?, ?, ?) ON CONFLICT(user_id, task_id) DO UPDATE SET started_at = excluded.started_at", (uid, task["id"], now))
+                conn.execute("INSERT INTO user_tasks (user_id, task_id, status, time_label) VALUES (?, ?, 'pending', ?) ON CONFLICT(user_id, task_id) DO UPDATE SET status = excluded.status, time_label = excluded.time_label", (uid, task["id"], f"ждём {delay_sec}с"))
+                return {"status": "pending", "time": f"ждём {delay_sec}с", "balance": u["balance"], "hold": u["hold"], "hold_release_at": next_reward_release_at(u), "message": f"Переход зафиксирован, проверь через {delay_sec} сек"}
+            elapsed = now - float(meta_row["started_at"])
+            if elapsed < delay_sec:
+                left = max(1, int(delay_sec - elapsed))
+                return {"status": "pending", "time": f"ещё {left}с", "balance": u["balance"], "hold": u["hold"], "hold_release_at": next_reward_release_at(u), "message": f"Подожди ещё {left} сек и нажми проверить"}
+
+    if kind in {"subscribe", "subscribe_react"} and not is_channel_member(task["chat_id"], int(tg_user["id"])):
         return {"status": "todo", "time": "нет подписки", "message": "Сначала подпишись на канал"}
+
     reward = int(task.get("reward", 0))
     ref_notify = (None, 0)
     with STATE_LOCK, get_db() as conn:
@@ -396,9 +430,9 @@ def check_task(req: TaskCheckReq):
             u["pending_rewards"].append({"amount": reward, "release_at": now + TASK_HOLD_SECONDS})
             ref_notify = grant_referral_share_locked(conn, u, reward, now)
         save_user_locked(conn, u)
-        if task.get("kind") == "subscribe_react":
+        if kind in {"subscribe_react", "manual_review"}:
             status_val, time_label = "hold", "холд 48ч"
-            msg = f"+{reward} ★ в холде на 48 часов" if reward > 0 else "Подписка есть, проверка реакций"
+            msg = f"+{reward} ★ в холде на 48 часов" if reward > 0 else "Отправлено на проверку"
         else:
             status_val, time_label = "done", "готово"
             msg = f"+{reward} ★ отправлено в холд на 48ч" if reward > 0 else "Канал открыт"
