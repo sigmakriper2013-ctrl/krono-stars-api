@@ -15,6 +15,7 @@ WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip()
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
 AUTO_SET_WEBHOOK = os.environ.get("AUTO_SET_WEBHOOK", "1").strip().lower() in {"1", "true", "yes"}
 WINTER_THEME = os.environ.get("WINTER_THEME", "").strip().lower() in {"1", "true", "yes", "on"}
+REF_BONUS_STARS = int(os.environ.get("REF_BONUS_STARS", "10"))
 
 ALLOWED_WITHDRAW_TIERS = {15, 25, 50, 100}
 NFT_MIN_BALANCE = 500
@@ -57,6 +58,7 @@ def init_db() -> None:
         conn.execute("CREATE TABLE IF NOT EXISTS withdrawals (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, username TEXT NOT NULL DEFAULT '', amount INTEGER NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL)")
         conn.execute("CREATE TABLE IF NOT EXISTS idempotency (idem_key TEXT PRIMARY KEY, request_id TEXT NOT NULL)")
         conn.execute("CREATE TABLE IF NOT EXISTS user_tasks (user_id TEXT NOT NULL, task_id INTEGER NOT NULL, status TEXT NOT NULL, time_label TEXT NOT NULL, PRIMARY KEY (user_id, task_id))")
+        conn.execute("CREATE TABLE IF NOT EXISTS referral_rewards (referrer_id TEXT NOT NULL, referred_id TEXT NOT NULL, bonus INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'hold', created_at REAL NOT NULL DEFAULT 0, PRIMARY KEY (referrer_id, referred_id))")
 
 def normalize_username(value: str | None) -> str:
     return (value or "").strip().lstrip("@").lower()
@@ -162,6 +164,33 @@ def next_reward_release_at(u: dict) -> float | None:
     pending = u.get("pending_rewards") or []
     return min((float(x.get("release_at", 0)) for x in pending if int(x.get("amount", 0)) > 0), default=None)
 
+def grant_referral_bonus_locked(conn: sqlite3.Connection, referred_user: dict, now: float) -> tuple[str | None, int]:
+    ref_uid = (referred_user.get("referrer_id") or "").strip()
+    referred_uid = referred_user["user_id"]
+    if not ref_uid or ref_uid == referred_uid or REF_BONUS_STARS <= 0:
+        return None, 0
+    exists = conn.execute("SELECT 1 FROM referral_rewards WHERE referrer_id = ? AND referred_id = ?", (ref_uid, referred_uid)).fetchone()
+    if exists:
+        return None, 0
+    ref_u = load_user_locked(conn, ref_uid)
+    release_matured_rewards(ref_u, now)
+    ref_u["hold"] += REF_BONUS_STARS
+    ref_u["pending_rewards"].append({"amount": REF_BONUS_STARS, "release_at": now + TASK_HOLD_SECONDS})
+    save_user_locked(conn, ref_u)
+    conn.execute("INSERT INTO referral_rewards (referrer_id, referred_id, bonus, status, created_at) VALUES (?, ?, ?, 'hold', ?)", (ref_uid, referred_uid, REF_BONUS_STARS, now))
+    return ref_uid, REF_BONUS_STARS
+
+def build_referrals_summary(conn: sqlite3.Connection, uid: str) -> tuple[list[dict], int, int]:
+    rows = conn.execute(
+        "SELECT u.user_id, u.username, COALESCE(rr.bonus, 0) AS bonus, COALESCE(rr.status, 'pending') AS status "
+        "FROM users u LEFT JOIN referral_rewards rr ON rr.referrer_id = u.referrer_id AND rr.referred_id = u.user_id "
+        "WHERE u.referrer_id = ?",
+        (uid,),
+    ).fetchall()
+    items = [{"user_id": r["user_id"], "username": r["username"] or r["user_id"], "bonus": int(r["bonus"]), "status": r["status"]} for r in rows]
+    total_bonus = sum(x["bonus"] for x in items)
+    return items, len(items), total_bonus
+
 def build_user_tasks(conn: sqlite3.Connection, uid: str) -> list[dict]:
     rows = conn.execute("SELECT task_id, status, time_label FROM user_tasks WHERE user_id = ?", (uid,)).fetchall()
     progress_map = {int(r["task_id"]): {"status": r["status"], "time": r["time_label"]} for r in rows}
@@ -256,7 +285,7 @@ async def telegram_webhook(request: Request):
                 u["referrer_id"] = ref_uid
                 save_user_locked(conn, u)
         winter_note = " · ❄ Winter Edition" if WINTER_THEME else ""
-        reply_text = f"Krono Stars{winter_note}\n\nЗарабатывай ★ за задания и приглашения.\nКанал: @krono_stars_channel\nПоддержка: @Krono_Stars_support"
+        reply_text = f"Krono Stars{winter_note}\n\nЗарабатывай ★ за задания и приглашения.\nБонус за друга: +{REF_BONUS_STARS} ★ (в холд после первого задания).\nКанал: @krono_stars_channel\nПоддержка: @Krono_Stars_support"
         rows = []
         if WEBAPP_URL:
             rows.append([{"text": "Открыть Krono Stars", "web_app": {"url": WEBAPP_URL}}])
@@ -299,7 +328,22 @@ def bootstrap(init_data: str = "", user_id: str = "", username: str = ""):
         user_items = [dict(r) for r in wd_rows]
         balance, hold, release_at, last_task_at = u["balance"], u["hold"], next_reward_release_at(u), u.get("last_task_at", 0)
         tasks = build_user_tasks(conn, uid)
-    return {"theme": "winter" if WINTER_THEME else "default", "balance": balance, "hold": hold, "hold_release_at": release_at, "last_task_at": last_task_at, "task_hold_hours": 48, "is_admin": is_admin_user(tg_user), "tasks": tasks, "withdrawals": list(reversed(user_items)), "leaders": {"all": [], "week": []}}
+        referrals, referrals_count, referrals_bonus = build_referrals_summary(conn, uid)
+    return {
+        "theme": "winter" if WINTER_THEME else "default",
+        "balance": balance,
+        "hold": hold,
+        "hold_release_at": release_at,
+        "last_task_at": last_task_at,
+        "task_hold_hours": 48,
+        "is_admin": is_admin_user(tg_user),
+        "tasks": tasks,
+        "referrals": referrals,
+        "referrals_count": referrals_count,
+        "referrals_bonus": referrals_bonus,
+        "withdrawals": list(reversed(user_items)),
+        "leaders": {"all": [], "week": []},
+    }
 
 @app.get("/leaders")
 def leaders(period: str = "all"):
@@ -335,6 +379,7 @@ def check_task(req: TaskCheckReq):
     if not is_channel_member(task["chat_id"], int(tg_user["id"])):
         return {"status": "todo", "time": "нет подписки", "message": "Сначала подпишись на канал"}
     reward = int(task.get("reward", 0))
+    ref_notify = (None, 0)
     with STATE_LOCK, get_db() as conn:
         u = load_user_locked(conn, uid, uname)
         release_matured_rewards(u, now)
@@ -347,6 +392,7 @@ def check_task(req: TaskCheckReq):
             u["hold"] += reward
             u["pending_rewards"].append({"amount": reward, "release_at": now + TASK_HOLD_SECONDS})
         save_user_locked(conn, u)
+        ref_notify = grant_referral_bonus_locked(conn, u, now)
         if task.get("kind") == "subscribe_react":
             status_val, time_label = "hold", "холд 48ч"
             msg = f"+{reward} ★ в холде на 48 часов" if reward > 0 else "Подписка есть, проверка реакций"
@@ -354,7 +400,10 @@ def check_task(req: TaskCheckReq):
             status_val, time_label = "done", "готово"
             msg = f"+{reward} ★ отправлено в холд на 48ч" if reward > 0 else "Канал открыт"
         conn.execute("INSERT INTO user_tasks (user_id, task_id, status, time_label) VALUES (?, ?, ?, ?) ON CONFLICT(user_id, task_id) DO UPDATE SET status = excluded.status, time_label = excluded.time_label", (uid, task["id"], status_val, time_label))
-        return {"status": status_val, "time": time_label, "balance": u["balance"], "hold": u["hold"], "hold_release_at": next_reward_release_at(u), "message": msg}
+        res = {"status": status_val, "time": time_label, "balance": u["balance"], "hold": u["hold"], "hold_release_at": next_reward_release_at(u), "message": msg}
+    if ref_notify[0] and ref_notify[1] > 0:
+        send_telegram("sendMessage", {"chat_id": ref_notify[0], "text": f"Друг @{uname or uid} выполнил задание! Тебе начислено +{ref_notify[1]} ★ в холд на 48ч."})
+    return res
 
 @app.post("/withdraw")
 def create_withdraw(req: WithdrawReq):
