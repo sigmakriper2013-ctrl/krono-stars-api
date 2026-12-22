@@ -518,7 +518,8 @@ async def telegram_webhook(request: Request):
         send_telegram(
             "sendMessage",
             {
-                "chat_id": cid,                "text": f"Krono Stars{' • Winter Edition' if WINTER_THEME else ''}\n\nРефералка: {int(round(REF_SHARE_RATE * 100))}% с дохода друзей.",
+                "chat_id": cid,
+                         "text": f"Krono Stars{' • Winter Edition' if WINTER_THEME else ''}\n\nРефералка: {int(round(REF_SHARE_RATE * 100))}% с дохода друзей.",
                 "reply_markup": {"inline_keyboard": rows},
             },
         )
@@ -775,5 +776,4 @@ def trigger_backup(request: Request):
     if not backup_sqlite_to_telegram():
         raise HTTPException(500, "Backup failed")
     return {"ok": True}
-
-          
+ 
