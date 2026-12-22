@@ -1,4 +1,4 @@
-import hashlib, hmac, json, os, sqlite3, threading, time, uuid
+import hashlib, hmac, json, os, shutil, sqlite3, tempfile, threading, time, uuid
 from contextlib import asynccontextmanager, contextmanager
 from urllib.parse import parse_qsl
 import httpx
@@ -22,6 +22,7 @@ NFT_MIN_BALANCE = 500
 MAX_INIT_DATA_AGE_SEC = 86400
 TASK_HOLD_SECONDS = 48 * 3600
 DB_PATH = os.environ.get("DB_PATH", "krono_stars.db")
+BACKUP_SECRET = os.environ.get("BACKUP_SECRET", "").strip()
 STATE_LOCK = threading.Lock()
 
 TASKS = [
@@ -66,7 +67,7 @@ def normalize_username(value: str | None) -> str:
 
 def format_leader_name(username: str | None, user_id: str) -> str:
     uname = normalize_username(username)
-    if uname:
+    if uname and not uname.isdigit():
         return f"@{uname}"
     tail = (user_id or "").strip()[-4:]
     return f"user_{tail}" if tail else "игрок"
@@ -113,6 +114,36 @@ def send_telegram(method: str, payload: dict) -> dict | None:
     except Exception as exc:
         print("Telegram API error:", exc)
         return None
+
+def backup_sqlite_to_telegram(caption: str = "Krono Stars авто-бэкап") -> bool:
+    if not os.path.exists(DB_PATH):
+        return False
+    tmp_dir = tempfile.mkdtemp(prefix="krono_bak_")
+    bak_path = os.path.join(tmp_dir, "krono_stars_backup.db")
+    try:
+        with STATE_LOCK:
+            src = sqlite3.connect(DB_PATH)
+            dst = sqlite3.connect(bak_path)
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+                src.close()
+        url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendDocument"
+        with open(bak_path, "rb") as f:
+            r = httpx.post(
+                url,
+                data={"chat_id": ADMIN_CHAT_ID, "caption": caption},
+                files={"document": ("krono_stars_backup.db", f, "application/octet-stream")},
+                timeout=30,
+            )
+            r.raise_for_status()
+        return True
+    except Exception as exc:
+        print("DB backup error:", exc)
+        return False
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 def register_webhook_on_startup() -> None:
     if not AUTO_SET_WEBHOOK or not WEBHOOK_URL:
@@ -521,3 +552,13 @@ def decide_withdraw(req_id: str, req: DecideReq):
         status, msg, user_id = decide_withdrawal_locked(conn, req_id, req.action)
     send_telegram("sendMessage", {"chat_id": user_id, "text": msg})
     return {"ok": True, "status": status, "message": msg}
+
+@app.post("/admin/backup")
+def trigger_backup(request: Request):
+    secret = request.headers.get("X-Backup-Secret", "")
+    if not BACKUP_SECRET or not hmac.compare_digest(secret, BACKUP_SECRET):
+        raise HTTPException(403, "Forbidden")
+    ok = backup_sqlite_to_telegram()
+    if not ok:
+        raise HTTPException(500, "Backup failed")
+    return {"ok": True}
