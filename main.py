@@ -15,7 +15,7 @@ WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip()
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
 AUTO_SET_WEBHOOK = os.environ.get("AUTO_SET_WEBHOOK", "1").strip().lower() in {"1", "true", "yes"}
 WINTER_THEME = os.environ.get("WINTER_THEME", "").strip().lower() in {"1", "true", "yes", "on"}
-REF_BONUS_STARS = int(os.environ.get("REF_BONUS_STARS", "10"))
+REF_SHARE_RATE = float(os.environ.get("REF_SHARE_RATE", "0.15"))
 
 ALLOWED_WITHDRAW_TIERS = {15, 25, 50, 100}
 NFT_MIN_BALANCE = 500
@@ -30,7 +30,7 @@ TASKS = [
 RULES_TEXT = (
     "Правила Krono Stars\n\n"
     "1. Переход в канал @krono_stars_channel — информационный, звёзды за него не начисляются.\n"
-    "2. Награды за задания и рефералов проходят проверку и холд (антифрод).\n"
+    "2. Реферальный бонус — 15% от дохода приглашённого друга (в холд 48ч, антифрод).\n"
     "3. За накрутку, мультиаккаунты и обход проверок начисляются страйки (лимит — 3/3).\n"
     "4. Доступные пакеты вывода подарками: 15, 25, 50 и 100 ★ (при отсутствии нарушений).\n"
     "5. По спорным ситуациям: @Krono_Stars_support"
@@ -164,25 +164,27 @@ def next_reward_release_at(u: dict) -> float | None:
     pending = u.get("pending_rewards") or []
     return min((float(x.get("release_at", 0)) for x in pending if int(x.get("amount", 0)) > 0), default=None)
 
-def grant_referral_bonus_locked(conn: sqlite3.Connection, referred_user: dict, now: float) -> tuple[str | None, int]:
+def grant_referral_share_locked(conn: sqlite3.Connection, referred_user: dict, earned_reward: int, now: float) -> tuple[str | None, int]:
     ref_uid = (referred_user.get("referrer_id") or "").strip()
     referred_uid = referred_user["user_id"]
-    if not ref_uid or ref_uid == referred_uid or REF_BONUS_STARS <= 0:
+    if not ref_uid or ref_uid == referred_uid or earned_reward <= 0 or REF_SHARE_RATE <= 0:
         return None, 0
-    exists = conn.execute("SELECT 1 FROM referral_rewards WHERE referrer_id = ? AND referred_id = ?", (ref_uid, referred_uid)).fetchone()
-    if exists:
-        return None, 0
+    share = max(1, int(earned_reward * REF_SHARE_RATE))
     ref_u = load_user_locked(conn, ref_uid)
     release_matured_rewards(ref_u, now)
-    ref_u["hold"] += REF_BONUS_STARS
-    ref_u["pending_rewards"].append({"amount": REF_BONUS_STARS, "release_at": now + TASK_HOLD_SECONDS})
+    ref_u["hold"] += share
+    ref_u["pending_rewards"].append({"amount": share, "release_at": now + TASK_HOLD_SECONDS})
     save_user_locked(conn, ref_u)
-    conn.execute("INSERT INTO referral_rewards (referrer_id, referred_id, bonus, status, created_at) VALUES (?, ?, ?, 'hold', ?)", (ref_uid, referred_uid, REF_BONUS_STARS, now))
-    return ref_uid, REF_BONUS_STARS
+    conn.execute(
+        "INSERT INTO referral_rewards (referrer_id, referred_id, bonus, status, created_at) VALUES (?, ?, ?, 'hold', ?) "
+        "ON CONFLICT(referrer_id, referred_id) DO UPDATE SET bonus = referral_rewards.bonus + excluded.bonus, status = 'hold'",
+        (ref_uid, referred_uid, share, now),
+    )
+    return ref_uid, share
 
 def build_referrals_summary(conn: sqlite3.Connection, uid: str) -> tuple[list[dict], int, int]:
     rows = conn.execute(
-        "SELECT u.user_id, u.username, COALESCE(rr.bonus, 0) AS bonus, COALESCE(rr.status, 'pending') AS status "
+        "SELECT u.user_id, u.username, COALESCE(rr.bonus, 0) AS bonus, COALESCE(rr.status, 'active') AS status "
         "FROM users u LEFT JOIN referral_rewards rr ON rr.referrer_id = u.referrer_id AND rr.referred_id = u.user_id "
         "WHERE u.referrer_id = ?",
         (uid,),
@@ -285,7 +287,8 @@ async def telegram_webhook(request: Request):
                 u["referrer_id"] = ref_uid
                 save_user_locked(conn, u)
         winter_note = " · ❄ Winter Edition" if WINTER_THEME else ""
-        reply_text = f"Krono Stars{winter_note}\n\nЗарабатывай ★ за задания и приглашения.\nБонус за друга: +{REF_BONUS_STARS} ★ (в холд после первого задания).\nКанал: @krono_stars_channel\nПоддержка: @Krono_Stars_support"
+        share_pct = int(round(REF_SHARE_RATE * 100))
+        reply_text = f"Krono Stars{winter_note}\n\nЗарабатывай ★ за задания и приглашения.\nРефералка: {share_pct}% с дохода друга (в холд 48ч).\nКанал: @krono_stars_channel\nПоддержка: @Krono_Stars_support"
         rows = []
         if WEBAPP_URL:
             rows.append([{"text": "Открыть Krono Stars", "web_app": {"url": WEBAPP_URL}}])
@@ -391,8 +394,8 @@ def check_task(req: TaskCheckReq):
         if reward > 0:
             u["hold"] += reward
             u["pending_rewards"].append({"amount": reward, "release_at": now + TASK_HOLD_SECONDS})
+            ref_notify = grant_referral_share_locked(conn, u, reward, now)
         save_user_locked(conn, u)
-        ref_notify = grant_referral_bonus_locked(conn, u, now)
         if task.get("kind") == "subscribe_react":
             status_val, time_label = "hold", "холд 48ч"
             msg = f"+{reward} ★ в холде на 48 часов" if reward > 0 else "Подписка есть, проверка реакций"
@@ -402,7 +405,7 @@ def check_task(req: TaskCheckReq):
         conn.execute("INSERT INTO user_tasks (user_id, task_id, status, time_label) VALUES (?, ?, ?, ?) ON CONFLICT(user_id, task_id) DO UPDATE SET status = excluded.status, time_label = excluded.time_label", (uid, task["id"], status_val, time_label))
         res = {"status": status_val, "time": time_label, "balance": u["balance"], "hold": u["hold"], "hold_release_at": next_reward_release_at(u), "message": msg}
     if ref_notify[0] and ref_notify[1] > 0:
-        send_telegram("sendMessage", {"chat_id": ref_notify[0], "text": f"Друг @{uname or uid} выполнил задание! Тебе начислено +{ref_notify[1]} ★ в холд на 48ч."})
+        send_telegram("sendMessage", {"chat_id": ref_notify[0], "text": f"Друг @{uname or uid} получил +{reward} ★ — тебе начислено 15% (+{ref_notify[1]} ★) в холд на 48ч."})
     return res
 
 @app.post("/withdraw")
