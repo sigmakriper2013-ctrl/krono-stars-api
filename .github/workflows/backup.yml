@@ -1,0 +1,16 @@
+name: Krono Stars DB Backup
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger backup on Render
+        run: |
+          curl -f -X POST "https://krono-stars-api.onrender.com/admin/backup" \
+            -H "X-Backup-Secret: ${{ secrets.BACKUP_SECRET }}"
+          
