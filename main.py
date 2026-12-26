@@ -39,14 +39,17 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
                 balance INTEGER NOT NULL DEFAULT 0,
-                streak INTEGER NOT NULL DEFAULT 0
+                streak INTEGER NOT NULL DEFAULT 0,
+                referrer_id INTEGER,
+                ref_earned INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS tasks (
                 id INTEGER PRIMARY KEY,
                 title TEXT NOT NULL,
-                reward INTEGER NOT NULL,
+                reward INTEGER NOT NULL DEFAULT 0,
                 url TEXT NOT NULL,
-                channel_ref TEXT NOT NULL
+                channel_ref TEXT NOT NULL,
+                is_own INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS user_tasks (
                 user_id INTEGER NOT NULL,
@@ -64,15 +67,26 @@ def init_db() -> None:
             );
             """
         )
-        existing = conn.execute("SELECT COUNT(*) AS c FROM tasks").fetchone()["c"]
-        if existing == 0:
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)")}
+        if "referrer_id" not in cols:
+            conn.execute("ALTER TABLE users ADD COLUMN referrer_id INTEGER")
+        if "ref_earned" not in cols:
+            conn.execute("ALTER TABLE users ADD COLUMN ref_earned INTEGER NOT NULL DEFAULT 0")
+
+        tcols = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)")}
+        if "is_own" not in tcols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN is_own INTEGER NOT NULL DEFAULT 0")
+
+        if conn.execute("SELECT COUNT(*) AS n FROM tasks").fetchone()["n"] == 0:
             conn.executemany(
-                "INSERT INTO tasks (id, title, reward, url, channel_ref) VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO tasks (id, title, reward, url, channel_ref, is_own) VALUES (?, ?, ?, ?, ?, ?)",
                 [
-                    (1, "Подписка на Krono Stars Канал", 100, "https://t.me/krono_stars_channel", CHANNEL_REF),
-                    (99, "Тестовое задание", 0, "", CHANNEL_REF),
+                    (1, "Krono Stars Канал", 0, "https://t.me/krono_stars_channel", CHANNEL_REF, 1),
+                    (2, "Партнёрский канал", 1, "https://t.me/krono_stars_channel", CHANNEL_REF, 0),
                 ],
             )
+        else:
+            conn.execute("UPDATE tasks SET reward = 0, is_own = 1 WHERE id = 1")
 
 
 @app.on_event("startup")
@@ -85,7 +99,7 @@ def resolve_user_id(x_user_id: Optional[str]) -> int:
         raise HTTPException(status_code=400, detail="Invalid X-User-Id")
     user_id = int(x_user_id)
     with get_db() as conn:
-        conn.execute("INSERT OR IGNORE INTO users (user_id, balance, streak) VALUES (?, 0, 0)", (user_id,))
+        conn.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
     return user_id
 
 
@@ -111,35 +125,51 @@ async def check_channel_subscription(chat_ref: str, user_id: int) -> tuple[bool,
     status = (data.get("result") or {}).get("status")
     if status in {"creator", "administrator", "member"}:
         return True, "ok"
-    if status == "restricted" and (data.get("result") or {}).get("is_member"):
+    if status == "restricted" and bool((data.get("result") or {}).get("is_member")):
         return True, "ok"
     return False, "not_subscribed"
 @app.get("/bootstrap")
 def bootstrap(x_user_id: Optional[str] = Header(default=None)):
     user_id = resolve_user_id(x_user_id)
     with get_db() as conn:
-        user = conn.execute("SELECT balance, streak FROM users WHERE user_id = ?", (user_id,)).fetchone()
+        user = conn.execute(
+            "SELECT balance, streak, ref_earned FROM users WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
         rows = conn.execute(
             """
-            SELECT t.id, t.title, t.reward, t.url, COALESCE(ut.status, 'available') AS status
+            SELECT t.id, t.title, t.reward, t.url, t.is_own, COALESCE(ut.status, 'available') AS status
             FROM tasks t
             LEFT JOIN user_tasks ut ON ut.task_id = t.id AND ut.user_id = ?
             ORDER BY t.id ASC
             """,
             (user_id,),
         ).fetchall()
-        history = [
-            {"title": r["title"], "reward": r["reward"]}
-            for r in rows
-            if r["status"] == "done" and r["reward"] > 0
-        ]
+        ref_count = conn.execute(
+            "SELECT COUNT(*) AS n FROM users WHERE referrer_id = ?",
+            (user_id,),
+        ).fetchone()["n"]
+        admin_stats = None
+        if user_id in ADMIN_IDS:
+            admin_stats = {
+                "users": conn.execute("SELECT COUNT(*) AS n FROM users").fetchone()["n"],
+                "done": conn.execute("SELECT COUNT(*) AS n FROM user_tasks WHERE status = 'done'").fetchone()["n"],
+            }
+    history = [
+        {"title": r["title"], "reward": r["reward"], "is_own": r["is_own"]}
+        for r in rows
+        if r["status"] == "done"
+    ]
     return {
         "user_id": user_id,
         "is_admin": user_id in ADMIN_IDS,
         "balance": user["balance"],
         "streak": user["streak"],
+        "ref_count": ref_count,
+        "ref_earned": user["ref_earned"],
         "tasks": [dict(r) for r in rows],
         "history": history,
+        "admin_stats": admin_stats,
     }
 
 
@@ -147,16 +177,11 @@ def bootstrap(x_user_id: Optional[str] = Header(default=None)):
 def start_task(body: TaskActionRequest, x_user_id: Optional[str] = Header(default=None)):
     user_id = resolve_user_id(x_user_id)
     with get_db() as conn:
-        current = conn.execute(
-            "SELECT status FROM user_tasks WHERE user_id = ? AND task_id = ?",
-            (user_id, body.task_id),
-        ).fetchone()
-        if current and current["status"] == "done":
-            return {"status": "done"}
         conn.execute(
             """
             INSERT INTO user_tasks (user_id, task_id, status) VALUES (?, ?, 'pending')
-            ON CONFLICT(user_id, task_id) DO UPDATE SET status = 'pending'
+            ON CONFLICT(user_id, task_id) DO UPDATE SET
+                status = CASE WHEN status = 'done' THEN 'done' ELSE 'pending' END
             """,
             (user_id, body.task_id),
         )
@@ -183,16 +208,13 @@ async def check_task(body: TaskActionRequest, x_user_id: Optional[str] = Header(
     if not subscribed:
         if reason.startswith("bot_check_error:"):
             detail = reason.split(":", 1)[1]
-            msg = "Бот не может проверить канал: добавьте его в админы и проверьте CHANNEL_REF"
+            msg = "Бот не в админах канала или неверный CHANNEL_REF"
             if user_id in ADMIN_IDS:
                 msg = f"{msg} ({detail})"
-            return {"status": "pending", "code": "bot_error", "message": msg}
-        return {
-            "status": "pending",
-            "code": "not_subscribed",
-            "message": "Подписка не найдена — подпишитесь на канал и нажмите «Проверить»",
-        }
+            return {"status": "pending", "message": msg}
+        return {"status": "pending", "message": "Подписка не подтверждена"}
 
+    reward = 0 if task["is_own"] else max(0, int(task["reward"] or 0))
     with get_db() as conn:
         conn.execute(
             """
@@ -201,32 +223,39 @@ async def check_task(body: TaskActionRequest, x_user_id: Optional[str] = Header(
             """,
             (user_id, body.task_id),
         )
-        reward = max(0, int(task["reward"] or 0))
-        conn.execute(
-            "UPDATE users SET balance = balance + ? WHERE user_id = ?",
-            (reward, user_id),
-        )
+        if reward > 0:
+            conn.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (reward, user_id))
+            ref_id = conn.execute("SELECT referrer_id FROM users WHERE user_id = ?", (user_id,)).fetchone()["referrer_id"]
+            cut = int(reward * 0.15)
+            if ref_id and cut > 0:
+                conn.execute(
+                    "UPDATE users SET balance = balance + ?, ref_earned = ref_earned + ? WHERE user_id = ?",
+                    (cut, cut, ref_id),
+                )
         balance = conn.execute("SELECT balance FROM users WHERE user_id = ?", (user_id,)).fetchone()["balance"]
+
     return {
         "status": "done",
         "balance": balance,
-        "message": "Отмечено (без награды)" if reward == 0 else None,
+        "message": "Канал открыт (без награды)" if reward == 0 else f"Начислено +{reward} ★",
     }
 
 
 @app.get("/admin/users/{target_user_id}")
 def admin_get_user(target_user_id: int, x_user_id: Optional[str] = Header(default=None)):
-    admin_id = resolve_user_id(x_user_id)
-    if admin_id not in ADMIN_IDS:
+    if resolve_user_id(x_user_id) not in ADMIN_IDS:
         raise HTTPException(status_code=403, detail="Forbidden")
     with get_db() as conn:
-        conn.execute("INSERT OR IGNORE INTO users (user_id, balance, streak) VALUES (?, 0, 0)", (target_user_id,))
-        user = conn.execute("SELECT user_id, balance, streak FROM users WHERE user_id = ?", (target_user_id,)).fetchone()
-        done_cnt = conn.execute(
-            "SELECT COUNT(*) AS c FROM user_tasks WHERE user_id = ? AND status = 'done'",
+        conn.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (target_user_id,))
+        user = conn.execute(
+            "SELECT user_id, balance, streak, ref_earned FROM users WHERE user_id = ?",
             (target_user_id,),
-        ).fetchone()["c"]
-    return {"user_id": user["user_id"], "balance": user["balance"], "streak": user["streak"], "completed_count": done_cnt}
+        ).fetchone()
+        done_cnt = conn.execute(
+            "SELECT COUNT(*) AS n FROM user_tasks WHERE user_id = ? AND status = 'done'",
+            (target_user_id,),
+        ).fetchone()["n"]
+    return {**dict(user), "completed_count": done_cnt}
 
 
 @app.post("/admin/balance")
@@ -235,7 +264,7 @@ def admin_grant_balance(body: BalanceGrantRequest, x_user_id: Optional[str] = He
     if admin_id not in ADMIN_IDS:
         raise HTTPException(status_code=403, detail="Forbidden")
     with get_db() as conn:
-        conn.execute("INSERT OR IGNORE INTO users (user_id, balance, streak) VALUES (?, 0, 0)", (body.user_id,))
+        conn.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (body.user_id,))
         cur = conn.execute("SELECT balance FROM users WHERE user_id = ?", (body.user_id,)).fetchone()["balance"]
         next_bal = max(0, cur + body.delta)
         conn.execute("UPDATE users SET balance = ? WHERE user_id = ?", (next_bal, body.user_id))
@@ -248,11 +277,10 @@ def admin_grant_balance(body: BalanceGrantRequest, x_user_id: Optional[str] = He
 
 @app.get("/admin/audit")
 def admin_audit(x_user_id: Optional[str] = Header(default=None)):
-    admin_id = resolve_user_id(x_user_id)
-    if admin_id not in ADMIN_IDS:
+    if resolve_user_id(x_user_id) not in ADMIN_IDS:
         raise HTTPException(status_code=403, detail="Forbidden")
     with get_db() as conn:
         rows = conn.execute(
-            "SELECT user_id, delta, balance_after, created_at FROM audit_log ORDER BY id DESC LIMIT 30"
+            "SELECT user_id, delta, balance_after, created_at FROM audit_log ORDER BY id DESC LIMIT 25"
         ).fetchall()
     return [dict(r) for r in rows]
