@@ -78,15 +78,13 @@ def init_db() -> None:
             conn.execute("ALTER TABLE tasks ADD COLUMN is_own INTEGER NOT NULL DEFAULT 0")
 
         if conn.execute("SELECT COUNT(*) AS n FROM tasks").fetchone()["n"] == 0:
-            conn.executemany(
+            conn.execute(
                 "INSERT INTO tasks (id, title, reward, url, channel_ref, is_own) VALUES (?, ?, ?, ?, ?, ?)",
-                [
-                    (1, "Krono Stars Канал", 0, "https://t.me/krono_stars_channel", CHANNEL_REF, 1),
-                    (2, "Партнёрский канал", 1, "https://t.me/krono_stars_channel", CHANNEL_REF, 0),
-                ],
+                (1, "Krono Stars Канал", 0, "https://t.me/krono_stars_channel", CHANNEL_REF, 1),
             )
         else:
             conn.execute("UPDATE tasks SET reward = 0, is_own = 1 WHERE id = 1")
+            conn.execute("DELETE FROM tasks WHERE id != 1 AND title = 'Партнёрский канал'")
 
 
 @app.on_event("startup")
@@ -149,12 +147,23 @@ def bootstrap(x_user_id: Optional[str] = Header(default=None)):
             "SELECT COUNT(*) AS n FROM users WHERE referrer_id = ?",
             (user_id,),
         ).fetchone()["n"]
+
+        leaders_rows = conn.execute(
+            "SELECT user_id, balance FROM users WHERE balance > 0 ORDER BY balance DESC, user_id ASC LIMIT 20"
+        ).fetchall()
+        leaderboard = [
+            {"rank": idx + 1, "user_id": r["user_id"], "balance": r["balance"]}
+            for idx, r in enumerate(leaders_rows)
+        ]
+        my_rank = next((item["rank"] for item in leaderboard if item["user_id"] == user_id), None)
+
         admin_stats = None
         if user_id in ADMIN_IDS:
             admin_stats = {
                 "users": conn.execute("SELECT COUNT(*) AS n FROM users").fetchone()["n"],
                 "done": conn.execute("SELECT COUNT(*) AS n FROM user_tasks WHERE status = 'done'").fetchone()["n"],
             }
+
     history = [
         {"title": r["title"], "reward": r["reward"], "is_own": r["is_own"]}
         for r in rows
@@ -169,6 +178,8 @@ def bootstrap(x_user_id: Optional[str] = Header(default=None)):
         "ref_earned": user["ref_earned"],
         "tasks": [dict(r) for r in rows],
         "history": history,
+        "leaderboard": leaderboard,
+        "my_rank": my_rank,
         "admin_stats": admin_stats,
     }
 
