@@ -10,11 +10,15 @@ from pydantic import BaseModel
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 CHANNEL_REF = os.getenv("CHANNEL_REF", "@krono_stars_channel")
+_admin_raw = ",".join(
+    part for part in (os.getenv("ADMIN_IDS", ""), os.getenv("ADMIN_CHAT_ID", "")) if part
+)
 ADMIN_IDS = {
     int(x.strip())
-    for x in os.getenv("ADMIN_IDS", "").split(",")
+    for x in _admin_raw.split(",")
     if x.strip().isdigit()
 }
+
 DB_PATH = os.getenv("DB_PATH", "krono_stars.db")
 
 app = FastAPI(title="Krono Stars API")
