@@ -15,7 +15,7 @@ ADMIN_HANDLE = os.getenv("ADMIN_HANDLE", "@Tretyi23").strip()
 DB_PATH = os.getenv("DB_PATH", "krono_stars.db").strip()
 MINI_APP_URL = os.getenv(
     "MINI_APP_URL",
-    "https://sigmakriper2013-ctrl.github.io/krono-stars-app/",
+    "https://sigmakriper2013-ctrl.github.io/krono-stars/",
 ).strip()
 
 _admin_raw = ",".join(
@@ -58,12 +58,14 @@ def init_db() -> None:
                 reward INTEGER NOT NULL DEFAULT 0,
                 url TEXT NOT NULL,
                 channel_ref TEXT NOT NULL,
-                is_own INTEGER NOT NULL DEFAULT 0
+                is_own INTEGER NOT NULL DEFAULT 0,
+                unsub_penalty INTEGER NOT NULL DEFAULT 1
             );
             CREATE TABLE IF NOT EXISTS user_tasks (
                 user_id INTEGER NOT NULL,
                 task_id INTEGER NOT NULL,
                 status TEXT NOT NULL DEFAULT 'available',
+                reward_paid INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (user_id, task_id)
             );
@@ -84,15 +86,34 @@ def init_db() -> None:
             );
             """
         )
+
+        task_cols = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+        if "unsub_penalty" not in task_cols:
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN unsub_penalty INTEGER NOT NULL DEFAULT 1"
+            )
+
+        ut_cols = {
+            r["name"] for r in conn.execute("PRAGMA table_info(user_tasks)").fetchall()
+        }
+        if "reward_paid" not in ut_cols:
+            conn.execute(
+                "ALTER TABLE user_tasks ADD COLUMN reward_paid INTEGER NOT NULL DEFAULT 0"
+            )
+
         if conn.execute("SELECT COUNT(*) AS n FROM tasks").fetchone()["n"] == 0:
             conn.execute(
-                "INSERT INTO tasks (id, title, reward, url, channel_ref, is_own) VALUES (?, ?, ?, ?, ?, ?)",
+                """
+                INSERT INTO tasks (id, title, reward, url, channel_ref, is_own, unsub_penalty)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
                 (
                     1,
                     "Подписка на Krono Stars Канал",
                     0,
                     "https://t.me/krono_stars_channel",
                     CHANNEL_REF,
+                    1,
                     1,
                 ),
             )
@@ -222,9 +243,8 @@ async def telegram_webhook(request: Request):
             "Канал: @krono_stars_channel\n"
             "Поддержка: @Krono_Stars_support"
         )
-        reply_markup: Optional[dict] = None
         if MINI_APP_URL.startswith("https://"):
-            reply_markup = {
+            reply_markup: Optional[dict] = {
                 "inline_keyboard": [
                     [
                         {"text": "Канал ↗", "url": "https://t.me/krono_stars_channel"},
@@ -248,8 +268,6 @@ async def telegram_webhook(request: Request):
         await tg_send_message(chat_id, welcome, reply_markup=reply_markup)
 
     return {"ok": True}
-
-
 @app.get("/bootstrap")
 def bootstrap(x_user_id: Optional[str] = Header(default=None)):
     uid = resolve_user(x_user_id)
@@ -260,7 +278,14 @@ def bootstrap(x_user_id: Optional[str] = Header(default=None)):
         ).fetchone()
         tasks = conn.execute(
             """
-            SELECT t.id, t.title, t.reward, t.url, t.is_own, COALESCE(ut.status, 'available') AS status
+            SELECT
+                t.id,
+                t.title,
+                t.reward,
+                t.url,
+                t.is_own,
+                t.unsub_penalty,
+                COALESCE(ut.status, 'available') AS status
             FROM tasks t
             LEFT JOIN user_tasks ut ON ut.task_id = t.id AND ut.user_id = ?
             ORDER BY t.id ASC
@@ -327,9 +352,10 @@ def start_task(body: TaskReq, x_user_id: Optional[str] = Header(default=None)):
     with db() as conn:
         conn.execute(
             """
-            INSERT INTO user_tasks (user_id, task_id, status, updated_at) VALUES (?, ?, 'pending', ?)
+            INSERT INTO user_tasks (user_id, task_id, status, reward_paid, updated_at)
+            VALUES (?, ?, 'pending', 0, ?)
             ON CONFLICT(user_id, task_id) DO UPDATE SET
-                status = CASE WHEN status = 'done' THEN 'done' ELSE 'pending' END,
+                status = CASE WHEN status IN ('done', 'revoked') THEN status ELSE 'pending' END,
                 updated_at = excluded.updated_at
             """,
             (uid, body.task_id, int(time.time())),
@@ -355,14 +381,27 @@ async def check_task(body: TaskReq, x_user_id: Optional[str] = Header(default=No
 
     reward = 0 if task["is_own"] else max(0, int(task["reward"] or 0))
     with db() as conn:
+        prev = conn.execute(
+            "SELECT status FROM user_tasks WHERE user_id = ? AND task_id = ?",
+            (uid, body.task_id),
+        ).fetchone()
+        already_done = bool(prev and prev["status"] == "done")
+
         conn.execute(
             """
-            INSERT INTO user_tasks (user_id, task_id, status, updated_at) VALUES (?, ?, 'done', ?)
-            ON CONFLICT(user_id, task_id) DO UPDATE SET status = 'done', updated_at = excluded.updated_at
+            INSERT INTO user_tasks (user_id, task_id, status, reward_paid, updated_at)
+            VALUES (?, ?, 'done', ?, ?)
+            ON CONFLICT(user_id, task_id) DO UPDATE SET
+                status = 'done',
+                reward_paid = CASE
+                    WHEN user_tasks.status = 'done' THEN user_tasks.reward_paid
+                    ELSE excluded.reward_paid
+                END,
+                updated_at = excluded.updated_at
             """,
-            (uid, body.task_id, int(time.time())),
+            (uid, body.task_id, reward, int(time.time())),
         )
-        if reward > 0:
+        if reward > 0 and not already_done:
             conn.execute(
                 "UPDATE users SET balance = balance + ? WHERE user_id = ?",
                 (reward, uid),
@@ -379,6 +418,62 @@ async def check_task(body: TaskReq, x_user_id: Optional[str] = Header(default=No
     return {
         "status": "done",
         "message": "Канал открыт (без награды)" if reward == 0 else f"Начислено +{reward} ★",
+    }
+
+
+@app.post("/tasks/verify-unsub")
+async def verify_unsub(body: TaskReq, x_user_id: Optional[str] = Header(default=None)):
+    uid = resolve_user(x_user_id)
+    with db() as conn:
+        task = conn.execute("SELECT * FROM tasks WHERE id = ?", (body.task_id,)).fetchone()
+        if not task:
+            raise HTTPException(status_code=404, detail="Task not found")
+        ut = conn.execute(
+            "SELECT status, reward_paid FROM user_tasks WHERE user_id = ? AND task_id = ?",
+            (uid, body.task_id),
+        ).fetchone()
+    if not ut or ut["status"] != "done":
+        return {"status": "skipped", "penalty": 0}
+
+    ok, _ = await is_member(task["channel_ref"] or CHANNEL_REF, uid)
+    if ok:
+        return {"status": "subscribed", "penalty": 0}
+
+    penalty = max(1, int(task["unsub_penalty"] or 1))
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with db() as conn:
+        updated = conn.execute(
+            """
+            UPDATE user_tasks
+            SET status = 'revoked', updated_at = ?
+            WHERE user_id = ? AND task_id = ? AND status = 'done'
+            """,
+            (int(time.time()), uid, body.task_id),
+        )
+        if updated.rowcount == 0:
+            return {"status": "skipped", "penalty": 0}
+
+        cur_bal = conn.execute(
+            "SELECT balance FROM users WHERE user_id = ?", (uid,)
+        ).fetchone()["balance"]
+        new_bal = max(0, cur_bal - penalty)
+        actual_delta = new_bal - cur_bal
+        conn.execute(
+            "UPDATE users SET balance = ? WHERE user_id = ?",
+            (new_bal, uid),
+        )
+        conn.execute(
+            """
+            INSERT INTO audit_log (admin_id, user_id, delta, balance_after, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (0, uid, actual_delta, new_bal, now_iso),
+        )
+    return {
+        "status": "revoked",
+        "penalty": abs(actual_delta),
+        "balance": new_bal,
+        "message": f"Обнаружена отписка: списано {abs(actual_delta)} ★",
     }
 
 
@@ -440,7 +535,11 @@ def admin_user(target: str, x_user_id: Optional[str] = Header(default=None)):
             "SELECT COUNT(*) AS n FROM user_tasks WHERE user_id = ? AND status = 'done'",
             (tid,),
         ).fetchone()["n"]
-    return {"user_id": user["user_id"], "balance": user["balance"], "completed_count": done}
+    return {
+        "user_id": user["user_id"],
+        "balance": user["balance"],
+        "completed_count": done,
+    }
 
 
 @app.get("/admin/completions")
