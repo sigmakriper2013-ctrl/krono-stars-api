@@ -9,14 +9,14 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-CHANNEL_REF = os.getenv("CHANNEL_REF", "@krono_stars_channel")
-ADMIN_HANDLE = os.getenv("ADMIN_HANDLE", "@Tretyi23")
-DB_PATH = os.getenv("DB_PATH", "krono_stars.db")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+CHANNEL_REF = os.getenv("CHANNEL_REF", "@krono_stars_channel").strip()
+ADMIN_HANDLE = os.getenv("ADMIN_HANDLE", "@Tretyi23").strip()
+DB_PATH = os.getenv("DB_PATH", "krono_stars.db").strip()
 MINI_APP_URL = os.getenv(
     "MINI_APP_URL",
     "https://sigmakriper2013-ctrl.github.io/krono-stars-app/",
-)
+).strip()
 
 _admin_raw = ",".join(
     p for p in (os.getenv("ADMIN_IDS", ""), os.getenv("ADMIN_CHAT_ID", "")) if p
@@ -100,6 +100,11 @@ def init_db() -> None:
             conn.execute("UPDATE tasks SET reward = 0, is_own = 1 WHERE id = 1")
 
 
+@app.get("/")
+def root():
+    return {"status": "ok", "service": "Krono Stars API"}
+
+
 def resolve_user(x_user_id: Optional[str]) -> int:
     if not x_user_id or not x_user_id.isdigit():
         raise HTTPException(status_code=400, detail="Invalid user_id")
@@ -154,20 +159,31 @@ async def tg_send_message(
     chat_id: int, text: str, reply_markup: Optional[dict] = None
 ) -> None:
     if not BOT_TOKEN:
+        print("TG_ERR: BOT_TOKEN is empty")
         return
     payload: dict = {"chat_id": chat_id, "text": text}
     if reply_markup:
         payload["reply_markup"] = reply_markup
-    async with httpx.AsyncClient(timeout=10) as client:
-        await client.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-            json=payload,
-        )
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+                json=payload,
+            )
+        if not resp.is_success:
+            print("TG_ERR:", resp.status_code, resp.text)
+    except Exception as exc:
+        print("TG_ERR_EXC:", repr(exc))
 
 
 @app.post("/webhook")
 async def telegram_webhook(request: Request):
-    update = await request.json()
+    try:
+        update = await request.json()
+    except Exception as exc:
+        print("WEBHOOK_JSON_ERR:", repr(exc))
+        return {"ok": True}
+
     message = update.get("message") or update.get("edited_message")
     if not message:
         return {"ok": True}
@@ -206,18 +222,30 @@ async def telegram_webhook(request: Request):
             "Канал: @krono_stars_channel\n"
             "Поддержка: @Krono_Stars_support"
         )
-        keyboard = {
-            "inline_keyboard": [
-                [
-                    {"text": "Канал ↗", "url": "https://t.me/krono_stars_channel"},
-                    {"text": "Поддержка ↗", "url": "https://t.me/Krono_Stars_support"},
-                ],
-                [
-                    {"text": "Открыть Krono Stars", "web_app": {"url": MINI_APP_URL}},
-                ],
-            ]
-        }
-        await tg_send_message(chat_id, welcome, reply_markup=keyboard)
+        reply_markup: Optional[dict] = None
+        if MINI_APP_URL.startswith("https://"):
+            reply_markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": "Канал ↗", "url": "https://t.me/krono_stars_channel"},
+                        {"text": "Поддержка ↗", "url": "https://t.me/Krono_Stars_support"},
+                    ],
+                    [
+                        {"text": "Открыть Krono Stars", "web_app": {"url": MINI_APP_URL}},
+                    ],
+                ]
+            }
+        else:
+            print("MINI_APP_URL_INVALID:", repr(MINI_APP_URL))
+            reply_markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": "Канал ↗", "url": "https://t.me/krono_stars_channel"},
+                        {"text": "Поддержка ↗", "url": "https://t.me/Krono_Stars_support"},
+                    ],
+                ]
+            }
+        await tg_send_message(chat_id, welcome, reply_markup=reply_markup)
 
     return {"ok": True}
 
