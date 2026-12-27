@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -13,6 +13,10 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 CHANNEL_REF = os.getenv("CHANNEL_REF", "@krono_stars_channel")
 ADMIN_HANDLE = os.getenv("ADMIN_HANDLE", "@Tretyi23")
 DB_PATH = os.getenv("DB_PATH", "krono_stars.db")
+MINI_APP_URL = os.getenv(
+    "MINI_APP_URL",
+    "https://sigmakriper2013-ctrl.github.io/krono-stars-app/",
+)
 
 _admin_raw = ",".join(
     p for p in (os.getenv("ADMIN_IDS", ""), os.getenv("ADMIN_CHAT_ID", "")) if p
@@ -83,7 +87,14 @@ def init_db() -> None:
         if conn.execute("SELECT COUNT(*) AS n FROM tasks").fetchone()["n"] == 0:
             conn.execute(
                 "INSERT INTO tasks (id, title, reward, url, channel_ref, is_own) VALUES (?, ?, ?, ?, ?, ?)",
-                (1, "Подписка на Krono Stars Канал", 0, "https://t.me/krono_stars_channel", CHANNEL_REF, 1),
+                (
+                    1,
+                    "Подписка на Krono Stars Канал",
+                    0,
+                    "https://t.me/krono_stars_channel",
+                    CHANNEL_REF,
+                    1,
+                ),
             )
         else:
             conn.execute("UPDATE tasks SET reward = 0, is_own = 1 WHERE id = 1")
@@ -124,14 +135,91 @@ async def is_member(ref: str, user_id: int) -> tuple[bool, str]:
             f"https://api.telegram.org/bot{BOT_TOKEN}/getChatMember",
             params={"chat_id": ref, "user_id": user_id},
         )
-    data = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
+    data = (
+        resp.json()
+        if resp.headers.get("content-type", "").startswith("application/json")
+        else {}
+    )
     if not resp.is_success or not data.get("ok"):
         return False, str(data.get("description") or resp.status_code)
     status = (data.get("result") or {}).get("status")
     ok = status in {"creator", "administrator", "member"} or (
-        status == "restricted" and bool((data.get("result") or {}).get("is_member"))
+        status == "restricted"
+        and bool((data.get("result") or {}).get("is_member"))
     )
     return ok, "ok" if ok else "not_subscribed"
+
+
+async def tg_send_message(
+    chat_id: int, text: str, reply_markup: Optional[dict] = None
+) -> None:
+    if not BOT_TOKEN:
+        return
+    payload: dict = {"chat_id": chat_id, "text": text}
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    async with httpx.AsyncClient(timeout=10) as client:
+        await client.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+            json=payload,
+        )
+
+
+@app.post("/webhook")
+async def telegram_webhook(request: Request):
+    update = await request.json()
+    message = update.get("message") or update.get("edited_message")
+    if not message:
+        return {"ok": True}
+
+    chat_id = (message.get("chat") or {}).get("id")
+    user = message.get("from") or {}
+    user_id = user.get("id")
+    text = (message.get("text") or "").strip()
+
+    if not chat_id or not user_id:
+        return {"ok": True}
+
+    if text.startswith("/start"):
+        parts = text.split(maxsplit=1)
+        ref_id = None
+        if len(parts) > 1 and parts[1].startswith("ref_"):
+            raw_ref = parts[1][4:].strip()
+            if raw_ref.isdigit() and int(raw_ref) != int(user_id):
+                ref_id = int(raw_ref)
+
+        now = int(time.time())
+        with db() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO users (user_id, last_seen, referrer_id) VALUES (?, ?, ?)",
+                (int(user_id), now, ref_id),
+            )
+            conn.execute(
+                "UPDATE users SET last_seen = ? WHERE user_id = ?",
+                (now, int(user_id)),
+            )
+
+        welcome = (
+            "Krono Stars · Winter Edition\n\n"
+            "Зарабатывай ★ за задания и приглашения.\n"
+            "Рефералка: 15% с дохода друга (в холд 48ч).\n"
+            "Канал: @krono_stars_channel\n"
+            "Поддержка: @Krono_Stars_support"
+        )
+        keyboard = {
+            "inline_keyboard": [
+                [
+                    {"text": "Канал ↗", "url": "https://t.me/krono_stars_channel"},
+                    {"text": "Поддержка ↗", "url": "https://t.me/Krono_Stars_support"},
+                ],
+                [
+                    {"text": "Открыть Krono Stars", "web_app": {"url": MINI_APP_URL}},
+                ],
+            ]
+        }
+        await tg_send_message(chat_id, welcome, reply_markup=keyboard)
+
+    return {"ok": True}
 
 
 @app.get("/bootstrap")
@@ -230,7 +318,11 @@ async def check_task(body: TaskReq, x_user_id: Optional[str] = Header(default=No
             raise HTTPException(status_code=404, detail="Task not found")
     ok, reason = await is_member(task["channel_ref"] or CHANNEL_REF, uid)
     if not ok:
-        msg = f"Подписка не подтверждена ({reason})" if uid in ADMIN_IDS else "Подписка не подтверждена"
+        msg = (
+            f"Подписка не подтверждена ({reason})"
+            if uid in ADMIN_IDS
+            else "Подписка не подтверждена"
+        )
         return {"status": "pending", "message": msg}
 
     reward = 0 if task["is_own"] else max(0, int(task["reward"] or 0))
@@ -243,7 +335,10 @@ async def check_task(body: TaskReq, x_user_id: Optional[str] = Header(default=No
             (uid, body.task_id, int(time.time())),
         )
         if reward > 0:
-            conn.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (reward, uid))
+            conn.execute(
+                "UPDATE users SET balance = balance + ? WHERE user_id = ?",
+                (reward, uid),
+            )
             ref_id = conn.execute(
                 "SELECT referrer_id FROM users WHERE user_id = ?", (uid,)
             ).fetchone()["referrer_id"]
@@ -265,7 +360,9 @@ def create_withdrawal(body: WithdrawReq, x_user_id: Optional[str] = Header(defau
     if body.amount < 3000:
         raise HTTPException(status_code=400, detail="Минимум для вывода 3000 ★")
     with db() as conn:
-        bal = conn.execute("SELECT balance FROM users WHERE user_id = ?", (uid,)).fetchone()["balance"]
+        bal = conn.execute(
+            "SELECT balance FROM users WHERE user_id = ?", (uid,)
+        ).fetchone()["balance"]
         if bal < body.amount:
             raise HTTPException(status_code=400, detail="Недостаточно звёзд")
         conn.execute(
@@ -344,6 +441,12 @@ def admin_set_balance(body: SetBalReq, x_user_id: Optional[str] = Header(default
         conn.execute("UPDATE users SET balance = ? WHERE user_id = ?", (nxt, body.user_id))
         conn.execute(
             "INSERT INTO audit_log (admin_id, user_id, delta, balance_after, created_at) VALUES (?, ?, ?, ?, ?)",
-            (admin_id, body.user_id, nxt - cur, nxt, datetime.now(timezone.utc).isoformat()),
+            (
+                admin_id,
+                body.user_id,
+                nxt - cur,
+                nxt,
+                datetime.now(timezone.utc).isoformat(),
+            ),
         )
     return {"user_id": body.user_id, "balance": nxt}
