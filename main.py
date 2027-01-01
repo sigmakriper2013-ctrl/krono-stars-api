@@ -11,6 +11,7 @@ from pydantic import BaseModel
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 CHANNEL_REF = os.getenv("CHANNEL_REF", "@krono_stars_channel").strip()
+SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "Krono_Stars_support").lstrip("@").strip()
 ADMIN_HANDLE = os.getenv("ADMIN_HANDLE", "@Tretyi23").strip()
 DB_PATH = os.getenv("DB_PATH", "krono_stars.db").strip()
 MINI_APP_URL = os.getenv(
@@ -33,9 +34,16 @@ app.add_middleware(
 
 
 def db() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def _norm_username(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    u = raw.strip().lstrip("@").lower()
+    return u or None
 
 
 @app.on_event("startup")
@@ -45,6 +53,8 @@ def init_db() -> None:
             """
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                first_name TEXT,
                 balance INTEGER NOT NULL DEFAULT 0,
                 hold INTEGER NOT NULL DEFAULT 0,
                 streak INTEGER NOT NULL DEFAULT 0,
@@ -73,6 +83,7 @@ def init_db() -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
                 amount INTEGER NOT NULL,
+                is_nft INTEGER NOT NULL DEFAULT 0,
                 status TEXT NOT NULL DEFAULT 'pending',
                 created_at TEXT NOT NULL
             );
@@ -87,6 +98,12 @@ def init_db() -> None:
             """
         )
 
+        user_cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+        if "username" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN username TEXT")
+        if "first_name" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN first_name TEXT")
+
         task_cols = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
         if "unsub_penalty" not in task_cols:
             conn.execute(
@@ -100,6 +117,16 @@ def init_db() -> None:
             conn.execute(
                 "ALTER TABLE user_tasks ADD COLUMN reward_paid INTEGER NOT NULL DEFAULT 0"
             )
+
+        wd_cols = {
+            r["name"] for r in conn.execute("PRAGMA table_info(withdrawals)").fetchall()
+        }
+        if "is_nft" not in wd_cols:
+            conn.execute(
+                "ALTER TABLE withdrawals ADD COLUMN is_nft INTEGER NOT NULL DEFAULT 0"
+            )
+
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_users_username ON users(username)")
 
         if conn.execute("SELECT COUNT(*) AS n FROM tasks").fetchone()["n"] == 0:
             conn.execute(
@@ -126,17 +153,32 @@ def root():
     return {"status": "ok", "service": "Krono Stars API"}
 
 
-def resolve_user(x_user_id: Optional[str]) -> int:
+def resolve_user(
+    x_user_id: Optional[str],
+    x_tg_username: Optional[str] = None,
+    x_tg_first_name: Optional[str] = None,
+) -> int:
     if not x_user_id or not x_user_id.isdigit():
         raise HTTPException(status_code=400, detail="Invalid user_id")
     uid = int(x_user_id)
     now = int(time.time())
+    uname = _norm_username(x_tg_username)
+    fname = (x_tg_first_name or "").strip()[:80] or None
     with db() as conn:
         conn.execute(
-            "INSERT OR IGNORE INTO users (user_id, last_seen) VALUES (?, ?)",
-            (uid, now),
+            "INSERT OR IGNORE INTO users (user_id, username, first_name, last_seen) VALUES (?, ?, ?, ?)",
+            (uid, uname, fname, now),
         )
-        conn.execute("UPDATE users SET last_seen = ? WHERE user_id = ?", (now, uid))
+        conn.execute(
+            """
+            UPDATE users
+            SET last_seen = ?,
+                username = COALESCE(?, username),
+                first_name = COALESCE(?, first_name)
+            WHERE user_id = ?
+            """,
+            (now, uname, fname, uid),
+        )
     return uid
 
 
@@ -145,11 +187,13 @@ class TaskReq(BaseModel):
 
 
 class WithdrawReq(BaseModel):
-    amount: int
+    amount: int = 0
+    is_nft: bool = False
 
 
 class SetBalReq(BaseModel):
-    user_id: int
+    user_id: Optional[int] = None
+    target: Optional[str] = None
     balance: int
 
 
@@ -180,7 +224,6 @@ async def tg_send_message(
     chat_id: int, text: str, reply_markup: Optional[dict] = None
 ) -> None:
     if not BOT_TOKEN:
-        print("TG_ERR: BOT_TOKEN is empty")
         return
     payload: dict = {"chat_id": chat_id, "text": text}
     if reply_markup:
@@ -197,12 +240,115 @@ async def tg_send_message(
         print("TG_ERR_EXC:", repr(exc))
 
 
+async def tg_answer_callback(callback_id: str, text: str) -> None:
+    if not BOT_TOKEN:
+        return
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            await client.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/answerCallbackQuery",
+                json={"callback_query_id": callback_id, "text": text[:190]},
+            )
+    except Exception as exc:
+        print("CB_ERR:", repr(exc))
+
+
+async def notify_admins_withdrawal(
+    wd_id: int, uid: int, username: Optional[str], amount: int, is_nft: bool
+) -> None:
+    tag = f"@{username}" if username else f"ID {uid}"
+    mode = "NFT (весь баланс)" if is_nft else "Обычный вывод"
+    text = (
+        f"Новая заявка на вывод #{wd_id}\n"
+        f"Пользователь: {tag} (ID: {uid})\n"
+        f"Сумма: {amount} ★ · {mode}"
+    )
+    markup = {
+        "inline_keyboard": [
+            [
+                {"text": "Одобрить", "callback_data": f"wd_ok:{wd_id}"},
+                {"text": "Отклонить", "callback_data": f"wd_no:{wd_id}"},
+            ]
+        ]
+    }
+    for admin_id in ADMIN_IDS:
+        await tg_send_message(admin_id, text, reply_markup=markup)
+
+
+def _apply_withdrawal_decision(wd_id: int, approve: bool, admin_id: int) -> tuple[bool, str]:
+    with db() as conn:
+        wd = conn.execute(
+            "SELECT id, user_id, amount, is_nft, status FROM withdrawals WHERE id = ?",
+            (wd_id,),
+        ).fetchone()
+        if not wd:
+            return False, "Заявка не найдена"
+        if wd["status"] != "pending":
+            return False, f"Уже обработана ({wd['status']})"
+
+        uid = wd["user_id"]
+        amt = int(wd["amount"])
+        if approve:
+            conn.execute(
+                "UPDATE users SET hold = MAX(0, hold - ?) WHERE user_id = ?",
+                (amt, uid),
+            )
+            conn.execute(
+                "UPDATE withdrawals SET status = 'approved' WHERE id = ?",
+                (wd_id,),
+            )
+            return True, f"Заявка #{wd_id} одобрена ({amt} ★)"
+        else:
+            conn.execute(
+                """
+                UPDATE users
+                SET hold = MAX(0, hold - ?), balance = balance + ?
+                WHERE user_id = ?
+                """,
+                (amt, amt, uid),
+            )
+            conn.execute(
+                "UPDATE withdrawals SET status = 'rejected' WHERE id = ?",
+                (wd_id,),
+            )
+            cur = conn.execute(
+                "SELECT balance FROM users WHERE user_id = ?", (uid,)
+            ).fetchone()["balance"]
+            conn.execute(
+                """
+                INSERT INTO audit_log (admin_id, user_id, delta, balance_after, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (admin_id, uid, amt, cur, datetime.now(timezone.utc).isoformat()),
+            )
+            return True, f"Заявка #{wd_id} отклонена, {amt} ★ возвращены"
+
+
 @app.post("/webhook")
 async def telegram_webhook(request: Request):
     try:
         update = await request.json()
-    except Exception as exc:
-        print("WEBHOOK_JSON_ERR:", repr(exc))
+    except Exception:
+        return {"ok": True}
+
+    cb = update.get("callback_query")
+    if cb:
+        cb_id = cb.get("id")
+        from_user = cb.get("from") or {}
+        admin_id = int(from_user.get("id") or 0)
+        data = (cb.get("data") or "").strip()
+        if admin_id not in ADMIN_IDS:
+            await tg_answer_callback(cb_id, "Нет прав")
+            return {"ok": True}
+        if data.startswith(("wd_ok:", "wd_no:")):
+            approve = data.startswith("wd_ok:")
+            raw_id = data.split(":", 1)[1]
+            if raw_id.isdigit():
+                ok, msg = _apply_withdrawal_decision(int(raw_id), approve, admin_id)
+                await tg_answer_callback(cb_id, msg)
+                chat_id = ((cb.get("message") or {}).get("chat") or {}).get("id")
+                if chat_id and ok:
+                    await tg_send_message(chat_id, msg)
         return {"ok": True}
 
     message = update.get("message") or update.get("edited_message")
@@ -217,6 +363,9 @@ async def telegram_webhook(request: Request):
     if not chat_id or not user_id:
         return {"ok": True}
 
+    uname = _norm_username(user.get("username"))
+    fname = (user.get("first_name") or "").strip()[:80] or None
+
     if text.startswith("/start"):
         parts = text.split(maxsplit=1)
         ref_id = None
@@ -228,12 +377,21 @@ async def telegram_webhook(request: Request):
         now = int(time.time())
         with db() as conn:
             conn.execute(
-                "INSERT OR IGNORE INTO users (user_id, last_seen, referrer_id) VALUES (?, ?, ?)",
-                (int(user_id), now, ref_id),
+                """
+                INSERT OR IGNORE INTO users (user_id, username, first_name, last_seen, referrer_id)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (int(user_id), uname, fname, now, ref_id),
             )
             conn.execute(
-                "UPDATE users SET last_seen = ? WHERE user_id = ?",
-                (now, int(user_id)),
+                """
+                UPDATE users
+                SET last_seen = ?,
+                    username = COALESCE(?, username),
+                    first_name = COALESCE(?, first_name)
+                WHERE user_id = ?
+                """,
+                (now, uname, fname, int(user_id)),
             )
 
         welcome = (
@@ -241,14 +399,15 @@ async def telegram_webhook(request: Request):
             "Зарабатывай ★ за задания и приглашения.\n"
             "Рефералка: 15% с дохода друга (в холд 48ч).\n"
             "Канал: @krono_stars_channel\n"
-            "Поддержка: @Krono_Stars_support"
+            f"Поддержка: @{SUPPORT_USERNAME}"
         )
+        support_url = f"https://t.me/{SUPPORT_USERNAME}"
         if MINI_APP_URL.startswith("https://"):
             reply_markup: Optional[dict] = {
                 "inline_keyboard": [
                     [
                         {"text": "Канал ↗", "url": "https://t.me/krono_stars_channel"},
-                        {"text": "Поддержка ↗", "url": "https://t.me/Krono_Stars_support"},
+                        {"text": "Поддержка ↗", "url": support_url},
                     ],
                     [
                         {"text": "Открыть Krono Stars", "web_app": {"url": MINI_APP_URL}},
@@ -256,12 +415,11 @@ async def telegram_webhook(request: Request):
                 ]
             }
         else:
-            print("MINI_APP_URL_INVALID:", repr(MINI_APP_URL))
             reply_markup = {
                 "inline_keyboard": [
                     [
                         {"text": "Канал ↗", "url": "https://t.me/krono_stars_channel"},
-                        {"text": "Поддержка ↗", "url": "https://t.me/Krono_Stars_support"},
+                        {"text": "Поддержка ↗", "url": support_url},
                     ],
                 ]
             }
@@ -269,11 +427,15 @@ async def telegram_webhook(request: Request):
 
     return {"ok": True}
 @app.get("/bootstrap")
-def bootstrap(x_user_id: Optional[str] = Header(default=None)):
-    uid = resolve_user(x_user_id)
+def bootstrap(
+    x_user_id: Optional[str] = Header(default=None),
+    x_tg_username: Optional[str] = Header(default=None),
+    x_tg_first_name: Optional[str] = Header(default=None),
+):
+    uid = resolve_user(x_user_id, x_tg_username, x_tg_first_name)
     with db() as conn:
         user = conn.execute(
-            "SELECT balance, hold, streak, ref_bonus FROM users WHERE user_id = ?",
+            "SELECT username, first_name, balance, hold, streak, ref_bonus FROM users WHERE user_id = ?",
             (uid,),
         ).fetchone()
         tasks = conn.execute(
@@ -295,27 +457,28 @@ def bootstrap(x_user_id: Optional[str] = Header(default=None)):
         refs = [
             dict(r)
             for r in conn.execute(
-                "SELECT user_id, ref_bonus AS earned FROM users WHERE referrer_id = ?",
+                "SELECT user_id, username, first_name, ref_bonus AS earned FROM users WHERE referrer_id = ?",
                 (uid,),
             )
         ]
         wds = [
             dict(r)
             for r in conn.execute(
-                "SELECT id, amount, status, created_at FROM withdrawals WHERE user_id = ? ORDER BY id DESC LIMIT 10",
+                "SELECT id, amount, is_nft, status, created_at FROM withdrawals WHERE user_id = ? ORDER BY id DESC LIMIT 10",
                 (uid,),
             )
         ]
         lb = [
             dict(r)
             for r in conn.execute(
-                "SELECT user_id, balance FROM users WHERE balance > 0 ORDER BY balance DESC LIMIT 20"
+                "SELECT user_id, username, first_name, balance FROM users WHERE balance > 0 ORDER BY balance DESC LIMIT 20"
             )
         ]
     return {
         "user_id": uid,
         "is_admin": uid in ADMIN_IDS,
         "admin_handle": ADMIN_HANDLE,
+        "support_handle": f"@{SUPPORT_USERNAME}",
         **dict(user),
         "tasks": [dict(r) for r in tasks],
         "referrals": refs,
@@ -332,7 +495,7 @@ def leaderboard(period: str = "all"):
             rows = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT user_id, balance FROM users WHERE balance > 0 AND last_seen >= ? ORDER BY balance DESC LIMIT 20",
+                    "SELECT user_id, username, first_name, balance FROM users WHERE balance > 0 AND last_seen >= ? ORDER BY balance DESC LIMIT 20",
                     (cutoff,),
                 )
             ]
@@ -340,15 +503,20 @@ def leaderboard(period: str = "all"):
             rows = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT user_id, balance FROM users WHERE balance > 0 ORDER BY balance DESC LIMIT 20"
+                    "SELECT user_id, username, first_name, balance FROM users WHERE balance > 0 ORDER BY balance DESC LIMIT 20"
                 )
             ]
     return {"period": period, "items": rows}
 
 
 @app.post("/tasks/start")
-def start_task(body: TaskReq, x_user_id: Optional[str] = Header(default=None)):
-    uid = resolve_user(x_user_id)
+def start_task(
+    body: TaskReq,
+    x_user_id: Optional[str] = Header(default=None),
+    x_tg_username: Optional[str] = Header(default=None),
+    x_tg_first_name: Optional[str] = Header(default=None),
+):
+    uid = resolve_user(x_user_id, x_tg_username, x_tg_first_name)
     with db() as conn:
         conn.execute(
             """
@@ -364,8 +532,13 @@ def start_task(body: TaskReq, x_user_id: Optional[str] = Header(default=None)):
 
 
 @app.post("/tasks/check")
-async def check_task(body: TaskReq, x_user_id: Optional[str] = Header(default=None)):
-    uid = resolve_user(x_user_id)
+async def check_task(
+    body: TaskReq,
+    x_user_id: Optional[str] = Header(default=None),
+    x_tg_username: Optional[str] = Header(default=None),
+    x_tg_first_name: Optional[str] = Header(default=None),
+):
+    uid = resolve_user(x_user_id, x_tg_username, x_tg_first_name)
     with db() as conn:
         task = conn.execute("SELECT * FROM tasks WHERE id = ?", (body.task_id,)).fetchone()
         if not task:
@@ -422,8 +595,13 @@ async def check_task(body: TaskReq, x_user_id: Optional[str] = Header(default=No
 
 
 @app.post("/tasks/verify-unsub")
-async def verify_unsub(body: TaskReq, x_user_id: Optional[str] = Header(default=None)):
-    uid = resolve_user(x_user_id)
+async def verify_unsub(
+    body: TaskReq,
+    x_user_id: Optional[str] = Header(default=None),
+    x_tg_username: Optional[str] = Header(default=None),
+    x_tg_first_name: Optional[str] = Header(default=None),
+):
+    uid = resolve_user(x_user_id, x_tg_username, x_tg_first_name)
     with db() as conn:
         task = conn.execute("SELECT * FROM tasks WHERE id = ?", (body.task_id,)).fetchone()
         if not task:
@@ -478,25 +656,52 @@ async def verify_unsub(body: TaskReq, x_user_id: Optional[str] = Header(default=
 
 
 @app.post("/withdrawals")
-def create_withdrawal(body: WithdrawReq, x_user_id: Optional[str] = Header(default=None)):
-    uid = resolve_user(x_user_id)
-    if body.amount < 3000:
-        raise HTTPException(status_code=400, detail="Минимум для вывода 3000 ★")
+async def create_withdrawal(
+    body: WithdrawReq,
+    x_user_id: Optional[str] = Header(default=None),
+    x_tg_username: Optional[str] = Header(default=None),
+    x_tg_first_name: Optional[str] = Header(default=None),
+):
+    uid = resolve_user(x_user_id, x_tg_username, x_tg_first_name)
     with db() as conn:
-        bal = conn.execute(
-            "SELECT balance FROM users WHERE user_id = ?", (uid,)
-        ).fetchone()["balance"]
-        if bal < body.amount:
-            raise HTTPException(status_code=400, detail="Недостаточно звёзд")
+        row = conn.execute(
+            "SELECT balance, username FROM users WHERE user_id = ?", (uid,)
+        ).fetchone()
+        bal = int(row["balance"])
+        username = row["username"]
+
+        if body.is_nft:
+            if bal < 500:
+                raise HTTPException(
+                    status_code=400, detail="Для вывода 500 (NFT) нужно минимум 500 ★"
+                )
+            amount = bal
+            is_nft = 1
+        else:
+            amount = int(body.amount)
+            is_nft = 0
+            if amount < 15:
+                raise HTTPException(status_code=400, detail="Минимум для вывода 15 ★")
+            if bal < amount:
+                raise HTTPException(status_code=400, detail="Недостаточно звёзд")
+
         conn.execute(
             "UPDATE users SET balance = balance - ?, hold = hold + ? WHERE user_id = ?",
-            (body.amount, body.amount, uid),
+            (amount, amount, uid),
         )
-        conn.execute(
-            "INSERT INTO withdrawals (user_id, amount, status, created_at) VALUES (?, ?, 'pending', ?)",
-            (uid, body.amount, datetime.now(timezone.utc).isoformat()),
+        cur = conn.execute(
+            "INSERT INTO withdrawals (user_id, amount, is_nft, status, created_at) VALUES (?, ?, ?, 'pending', ?)",
+            (uid, amount, is_nft, datetime.now(timezone.utc).isoformat()),
         )
-    return {"message": "Заявка на вывод создана"}
+        wd_id = int(cur.lastrowid)
+
+    await notify_admins_withdrawal(wd_id, uid, username, amount, bool(is_nft))
+    return {
+        "id": wd_id,
+        "amount": amount,
+        "is_nft": bool(is_nft),
+        "message": f"Заявка #{wd_id} на {amount} ★ создана",
+    }
 
 
 @app.get("/admin/stats")
@@ -512,7 +717,13 @@ def admin_stats(x_user_id: Optional[str] = Header(default=None)):
         pending = [
             dict(r)
             for r in conn.execute(
-                "SELECT id, user_id, amount FROM withdrawals WHERE status = 'pending' ORDER BY id DESC LIMIT 10"
+                """
+                SELECT w.id, w.user_id, u.username, u.first_name, w.amount, w.is_nft, w.created_at
+                FROM withdrawals w
+                LEFT JOIN users u ON u.user_id = w.user_id
+                WHERE w.status = 'pending'
+                ORDER BY w.id DESC LIMIT 20
+                """
             )
         ]
     return {"online_5m": online, "total_users": total, "pending": pending}
@@ -522,22 +733,30 @@ def admin_stats(x_user_id: Optional[str] = Header(default=None)):
 def admin_user(target: str, x_user_id: Optional[str] = Header(default=None)):
     if resolve_user(x_user_id) not in ADMIN_IDS:
         raise HTTPException(status_code=403, detail="Forbidden")
-    if not target.isdigit():
-        raise HTTPException(status_code=404, detail="Укажите числовой user_id")
-    tid = int(target)
+    q = target.strip().lstrip("@").lower()
     with db() as conn:
-        user = conn.execute(
-            "SELECT user_id, balance FROM users WHERE user_id = ?", (tid,)
-        ).fetchone()
+        if q.isdigit():
+            user = conn.execute(
+                "SELECT user_id, username, first_name, balance, hold FROM users WHERE user_id = ?",
+                (int(q),),
+            ).fetchone()
+        else:
+            user = conn.execute(
+                "SELECT user_id, username, first_name, balance, hold FROM users WHERE LOWER(username) = ?",
+                (q,),
+            ).fetchone()
         if not user:
             raise HTTPException(status_code=404, detail="Пользователь не найден")
         done = conn.execute(
             "SELECT COUNT(*) AS n FROM user_tasks WHERE user_id = ? AND status = 'done'",
-            (tid,),
+            (user["user_id"],),
         ).fetchone()["n"]
     return {
         "user_id": user["user_id"],
+        "username": user["username"],
+        "first_name": user["first_name"],
         "balance": user["balance"],
+        "hold": user["hold"],
         "completed_count": done,
     }
 
@@ -561,19 +780,61 @@ def admin_set_balance(body: SetBalReq, x_user_id: Optional[str] = Header(default
         raise HTTPException(status_code=403, detail="Forbidden")
     nxt = max(0, int(body.balance))
     with db() as conn:
-        conn.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (body.user_id,))
+        target_uid: Optional[int] = body.user_id
+        if target_uid is None and body.target:
+            q = body.target.strip().lstrip("@").lower()
+            if q.isdigit():
+                target_uid = int(q)
+            else:
+                row = conn.execute(
+                    "SELECT user_id FROM users WHERE LOWER(username) = ?", (q,)
+                ).fetchone()
+                if row:
+                    target_uid = int(row["user_id"])
+        if target_uid is None:
+            raise HTTPException(status_code=404, detail="Пользователь не найден")
+
+        conn.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (target_uid,))
         cur = conn.execute(
-            "SELECT balance FROM users WHERE user_id = ?", (body.user_id,)
+            "SELECT balance FROM users WHERE user_id = ?", (target_uid,)
         ).fetchone()["balance"]
-        conn.execute("UPDATE users SET balance = ? WHERE user_id = ?", (nxt, body.user_id))
+        conn.execute(
+            "UPDATE users SET balance = ? WHERE user_id = ?", (nxt, target_uid)
+        )
         conn.execute(
             "INSERT INTO audit_log (admin_id, user_id, delta, balance_after, created_at) VALUES (?, ?, ?, ?, ?)",
             (
                 admin_id,
-                body.user_id,
+                target_uid,
                 nxt - cur,
                 nxt,
                 datetime.now(timezone.utc).isoformat(),
             ),
         )
-    return {"user_id": body.user_id, "balance": nxt}
+    return {"user_id": target_uid, "balance": nxt}
+
+
+@app.post("/admin/withdrawals/{wd_id}/approve")
+def admin_approve_withdrawal(
+    wd_id: int, x_user_id: Optional[str] = Header(default=None)
+):
+    admin_id = resolve_user(x_user_id)
+    if admin_id not in ADMIN_IDS:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    ok, msg = _apply_withdrawal_decision(wd_id, True, admin_id)
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    return {"message": msg}
+
+
+@app.post("/admin/withdrawals/{wd_id}/reject")
+def admin_reject_withdrawal(
+    wd_id: int, x_user_id: Optional[str] = Header(default=None)
+):
+    admin_id = resolve_user(x_user_id)
+    if admin_id not in ADMIN_IDS:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    ok, msg = _apply_withdrawal_decision(wd_id, False, admin_id)
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    return {"message": msg}
