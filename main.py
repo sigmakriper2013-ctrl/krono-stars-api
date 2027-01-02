@@ -224,6 +224,7 @@ async def tg_send_message(
     chat_id: int, text: str, reply_markup: Optional[dict] = None
 ) -> None:
     if not BOT_TOKEN:
+        print("TG_ERR: BOT_TOKEN is empty")
         return
     payload: dict = {"chat_id": chat_id, "text": text}
     if reply_markup:
@@ -328,7 +329,8 @@ def _apply_withdrawal_decision(wd_id: int, approve: bool, admin_id: int) -> tupl
 async def telegram_webhook(request: Request):
     try:
         update = await request.json()
-    except Exception:
+    except Exception as exc:
+        print("WEBHOOK_JSON_ERR:", repr(exc))
         return {"ok": True}
 
     cb = update.get("callback_query")
@@ -394,6 +396,7 @@ async def telegram_webhook(request: Request):
                 (now, uname, fname, int(user_id)),
             )
 
+        support_url = f"https://t.me/{SUPPORT_USERNAME}"
         welcome = (
             "Krono Stars · Winter Edition\n\n"
             "Зарабатывай ★ за задания и приглашения.\n"
@@ -401,7 +404,6 @@ async def telegram_webhook(request: Request):
             "Канал: @krono_stars_channel\n"
             f"Поддержка: @{SUPPORT_USERNAME}"
         )
-        support_url = f"https://t.me/{SUPPORT_USERNAME}"
         if MINI_APP_URL.startswith("https://"):
             reply_markup: Optional[dict] = {
                 "inline_keyboard": [
@@ -733,9 +735,9 @@ def admin_stats(x_user_id: Optional[str] = Header(default=None)):
 def admin_user(target: str, x_user_id: Optional[str] = Header(default=None)):
     if resolve_user(x_user_id) not in ADMIN_IDS:
         raise HTTPException(status_code=403, detail="Forbidden")
-    q = target.strip().lstrip("@").lower()
+    q = _norm_username(target)
     with db() as conn:
-        if q.isdigit():
+        if q and q.isdigit():
             user = conn.execute(
                 "SELECT user_id, username, first_name, balance, hold FROM users WHERE user_id = ?",
                 (int(q),),
@@ -782,8 +784,8 @@ def admin_set_balance(body: SetBalReq, x_user_id: Optional[str] = Header(default
     with db() as conn:
         target_uid: Optional[int] = body.user_id
         if target_uid is None and body.target:
-            q = body.target.strip().lstrip("@").lower()
-            if q.isdigit():
+            q = _norm_username(body.target)
+            if q and q.isdigit():
                 target_uid = int(q)
             else:
                 row = conn.execute(
